@@ -1,0 +1,33 @@
+{
+  "name": "telepilot-g2",
+  "version": "1.0.0",
+  "private": true,
+  "description": "TelePilot G2 — One-Glance Read & Write Telegram Copilot for Even Realities G2 Smart Glasses",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc -b && vite build",
+    "preview": "vite preview",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "relay": "node server/telegram-relay.mjs",
+    "pack:ehpk": "npm run build && mkdir -p release && rm -f ./dist/telepilot-g2.ehpk && npx --yes @evenrealities/evenhub-cli@0.2.0 pack app.json ./dist -o ./dist/telepilot-g2.ehpk && cp ./dist/telepilot-g2.ehpk ./release/telepilot-g2.ehpk"
+  },
+  "dependencies": {
+    "@evenrealities/even_hub_sdk": "0.0.16",
+    "@evenrealities/pretext": "0.1.4",
+    "lucide-react": "^0.511.0",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "@types/react": "^19.1.0",
+    "@types/react-dom": "^19.1.0",
+    "@vitejs/plugin-react": "^4.5.0",
+    "jsdom": "^26.1.0",
+    "typescript": "^5.8.3",
+    "vite": "^6.3.5",
+    "vitest": "^3.1.4"
+  }
+}
