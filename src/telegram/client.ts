@@ -1,4 +1,10 @@
-import type { TelegramAuditEntry, TelegramThread } from '../types/telepilot';
+import type {
+  MtprotoUser,
+  RelayHealthStatus,
+  TelegramAuditEntry,
+  TelegramThread,
+  TelegramTransport,
+} from '../types/telepilot';
 
 export interface LiveRelayConfig {
   relayUrl: string;
@@ -7,6 +13,7 @@ export interface LiveRelayConfig {
 
 export interface SendMessageParams {
   mode: 'demo' | 'live';
+  transport?: TelegramTransport;
   chatId: string | number;
   text: string;
   replyToMessageId?: number;
@@ -63,7 +70,7 @@ export function createAbortedAuditEntry(params: {
     id: nextAuditId(),
     timestamp: new Date().toISOString(),
     mode: params.mode,
-    endpoint: 'POST /bot<token>/sendMessage [ABORTED BY 3s GUARD]',
+    endpoint: 'POST sendMessage [CANCELLED]',
     status: 'aborted',
     latencyMs: 0,
     request: formatTelegramSendRequest({
@@ -80,24 +87,15 @@ export function createAbortedAuditEntry(params: {
 export async function checkRelayHealth(
   relayUrl: string,
   fetchImpl: typeof fetch = fetch,
-): Promise<{ ok: boolean; service?: string; hasEnvToken?: boolean; error?: string }> {
+): Promise<RelayHealthStatus> {
   try {
     const cleanBase = relayUrl.replace(/\/+$/, '');
     const res = await fetchImpl(`${cleanBase}/api/health`);
-    const data = (await res.json()) as {
-      ok?: boolean;
-      service?: string;
-      hasEnvToken?: boolean;
-      error?: string;
-    };
+    const data = (await res.json()) as RelayHealthStatus;
     if (!res.ok || !data.ok) {
       return { ok: false, error: data.error || `HTTP ${res.status}` };
     }
-    return {
-      ok: true,
-      service: data.service,
-      hasEnvToken: data.hasEnvToken,
-    };
+    return data;
   } catch (err) {
     return {
       ok: false,
@@ -105,6 +103,137 @@ export async function checkRelayHealth(
     };
   }
 }
+
+// ---------------- MTPROTO PERSONAL ACCOUNT ----------------
+
+export async function mtprotoSendCode(
+  relayUrl: string,
+  params: { apiId: number; apiHash: string; phoneNumber: string },
+  fetchImpl: typeof fetch = fetch,
+): Promise<{ ok: boolean; authId?: string; isCodeViaApp?: boolean; error?: string }> {
+  try {
+    const cleanBase = relayUrl.replace(/\/+$/, '');
+    const res = await fetchImpl(`${cleanBase}/api/mtproto/send-code`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(params),
+    });
+    const data = (await res.json()) as {
+      ok?: boolean;
+      authId?: string;
+      isCodeViaApp?: boolean;
+      error?: string;
+    };
+    if (!res.ok || !data.ok) {
+      return { ok: false, error: data.error || `HTTP ${res.status}` };
+    }
+    return { ok: true, authId: data.authId, isCodeViaApp: data.isCodeViaApp };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'Send code failed' };
+  }
+}
+
+export async function mtprotoSignIn(
+  relayUrl: string,
+  params: { authId: string; code: string; password?: string },
+  fetchImpl: typeof fetch = fetch,
+): Promise<{
+  ok: boolean;
+  user?: MtprotoUser;
+  sessionString?: string;
+  requiresPassword?: boolean;
+  error?: string;
+}> {
+  try {
+    const cleanBase = relayUrl.replace(/\/+$/, '');
+    const res = await fetchImpl(`${cleanBase}/api/mtproto/sign-in`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(params),
+    });
+    const data = (await res.json()) as {
+      ok?: boolean;
+      user?: MtprotoUser;
+      sessionString?: string;
+      requiresPassword?: boolean;
+      error?: string;
+    };
+    if (!res.ok || !data.ok) {
+      return {
+        ok: false,
+        requiresPassword: Boolean(data.requiresPassword),
+        error: data.error || `HTTP ${res.status}`,
+      };
+    }
+    return { ok: true, user: data.user, sessionString: data.sessionString };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'Sign-in failed' };
+  }
+}
+
+export async function mtprotoConnectSession(
+  relayUrl: string,
+  params: { apiId: number; apiHash: string; sessionString: string },
+  fetchImpl: typeof fetch = fetch,
+): Promise<{ ok: boolean; user?: MtprotoUser; error?: string }> {
+  try {
+    const cleanBase = relayUrl.replace(/\/+$/, '');
+    const res = await fetchImpl(`${cleanBase}/api/mtproto/connect`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(params),
+    });
+    const data = (await res.json()) as { ok?: boolean; user?: MtprotoUser; error?: string };
+    if (!res.ok || !data.ok) {
+      return { ok: false, error: data.error || `HTTP ${res.status}` };
+    }
+    return { ok: true, user: data.user };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'Reconnect failed' };
+  }
+}
+
+export async function mtprotoFetchDialogs(
+  relayUrl: string,
+  limit = 20,
+  fetchImpl: typeof fetch = fetch,
+): Promise<{ ok: boolean; threads: TelegramThread[]; user?: MtprotoUser; error?: string }> {
+  try {
+    const cleanBase = relayUrl.replace(/\/+$/, '');
+    const res = await fetchImpl(`${cleanBase}/api/mtproto/dialogs?limit=${limit}`);
+    const data = (await res.json()) as {
+      ok?: boolean;
+      threads?: TelegramThread[];
+      user?: MtprotoUser;
+      error?: string;
+    };
+    if (!res.ok || !data.ok) {
+      return { ok: false, threads: [], error: data.error || `HTTP ${res.status}` };
+    }
+    return { ok: true, threads: data.threads ?? [], user: data.user };
+  } catch (err) {
+    return {
+      ok: false,
+      threads: [],
+      error: err instanceof Error ? err.message : 'Failed to load dialogs',
+    };
+  }
+}
+
+export async function mtprotoDisconnect(
+  relayUrl: string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<boolean> {
+  try {
+    const cleanBase = relayUrl.replace(/\/+$/, '');
+    const res = await fetchImpl(`${cleanBase}/api/mtproto/disconnect`, { method: 'POST' });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+// ---------------- BOT API ----------------
 
 export async function verifyTelegramBot(
   liveConfig: LiveRelayConfig,
@@ -174,7 +303,7 @@ export async function pollTelegramThreads(
           id: nextAuditId(),
           timestamp: new Date().toISOString(),
           mode: 'live',
-          endpoint: 'POST /api/telegram/poll -> getUpdates',
+          endpoint: 'POST /api/telegram/poll',
           status: 'error',
           latencyMs,
           request: reqBody,
@@ -192,7 +321,7 @@ export async function pollTelegramThreads(
         id: nextAuditId(),
         timestamp: new Date().toISOString(),
         mode: 'live',
-        endpoint: 'POST /api/telegram/poll -> getUpdates',
+        endpoint: 'POST /api/telegram/poll',
         status: 'ok',
         latencyMs,
         request: reqBody,
@@ -215,7 +344,7 @@ export async function pollTelegramThreads(
         id: nextAuditId(),
         timestamp: new Date().toISOString(),
         mode: 'live',
-        endpoint: 'POST /api/telegram/poll -> getUpdates',
+        endpoint: 'POST /api/telegram/poll',
         status: 'error',
         latencyMs,
         request: reqBody,
@@ -236,19 +365,10 @@ export async function dispatchTelegramReply(
     replyToMessageId: params.replyToMessageId,
   });
 
-  if (params.mode === 'demo' || !params.liveConfig) {
+  if (params.mode === 'demo' || params.transport === 'demo' || !params.liveConfig) {
     demoMsgId += 1;
     const sentAt = new Date().toISOString();
-    const latencyMs = Math.max(12, Math.round(performance.now() - started + 28));
-    const responsePayload = {
-      ok: true,
-      result: {
-        message_id: demoMsgId,
-        chat: { id: params.chatId },
-        date: Math.floor(Date.now() / 1000),
-        text: params.text.trim(),
-      },
-    };
+    const latencyMs = Math.max(12, Math.round(performance.now() - started + 18));
     return {
       ok: true,
       mode: 'demo',
@@ -258,16 +378,95 @@ export async function dispatchTelegramReply(
         id: nextAuditId(),
         timestamp: sentAt,
         mode: 'demo',
-        endpoint: 'POST https://api.telegram.org/bot<demo>/sendMessage',
+        endpoint: 'LOCAL sample sendMessage',
         status: 'ok',
         latencyMs,
         request: telegramPayload,
-        response: responsePayload,
+        response: { ok: true, message_id: demoMsgId },
       },
     };
   }
 
   const cleanBase = params.liveConfig.relayUrl.replace(/\/+$/, '');
+
+  // Personal MTProto send
+  if (params.transport === 'mtproto') {
+    try {
+      const res = await fetchImpl(`${cleanBase}/api/mtproto/send`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          peerId: String(params.chatId),
+          text: params.text.trim(),
+          replyToMessageId: params.replyToMessageId,
+        }),
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        messageId?: number;
+        sentAt?: string;
+        error?: string;
+      };
+      const latencyMs = Math.max(1, Math.round(performance.now() - started));
+      if (!res.ok || !data.ok) {
+        return {
+          ok: false,
+          mode: 'live',
+          telegramMessageId: 0,
+          sentAt: new Date().toISOString(),
+          error: data.error || `HTTP ${res.status}`,
+          audit: {
+            id: nextAuditId(),
+            timestamp: new Date().toISOString(),
+            mode: 'live',
+            endpoint: 'POST /api/mtproto/send',
+            status: 'error',
+            latencyMs,
+            request: telegramPayload,
+            response: { ok: false, error: data.error || `HTTP ${res.status}` },
+          },
+        };
+      }
+      const sentAt = data.sentAt || new Date().toISOString();
+      return {
+        ok: true,
+        mode: 'live',
+        telegramMessageId: data.messageId ?? Date.now(),
+        sentAt,
+        audit: {
+          id: nextAuditId(),
+          timestamp: sentAt,
+          mode: 'live',
+          endpoint: 'POST /api/mtproto/send',
+          status: 'ok',
+          latencyMs,
+          request: telegramPayload,
+          response: { ok: true, message_id: data.messageId },
+        },
+      };
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'MTProto send error';
+      return {
+        ok: false,
+        mode: 'live',
+        telegramMessageId: 0,
+        sentAt: new Date().toISOString(),
+        error: message,
+        audit: {
+          id: nextAuditId(),
+          timestamp: new Date().toISOString(),
+          mode: 'live',
+          endpoint: 'POST /api/mtproto/send',
+          status: 'error',
+          latencyMs: Math.max(1, Math.round(performance.now() - started)),
+          request: telegramPayload,
+          response: { ok: false, error: message },
+        },
+      };
+    }
+  }
+
+  // Bot API send
   try {
     const res = await fetchImpl(`${cleanBase}/api/telegram/send`, {
       method: 'POST',
@@ -303,7 +502,7 @@ export async function dispatchTelegramReply(
           id: nextAuditId(),
           timestamp: new Date().toISOString(),
           mode: 'live',
-          endpoint: 'POST /api/telegram/send -> sendMessage',
+          endpoint: 'POST /api/telegram/send',
           status: 'error',
           latencyMs,
           request: telegramPayload,
@@ -322,7 +521,7 @@ export async function dispatchTelegramReply(
         id: nextAuditId(),
         timestamp: sentAt,
         mode: 'live',
-        endpoint: 'POST /api/telegram/send -> sendMessage',
+        endpoint: 'POST /api/telegram/send',
         status: 'ok',
         latencyMs,
         request: telegramPayload,
@@ -342,7 +541,7 @@ export async function dispatchTelegramReply(
         id: nextAuditId(),
         timestamp: new Date().toISOString(),
         mode: 'live',
-        endpoint: 'POST /api/telegram/send -> sendMessage',
+        endpoint: 'POST /api/telegram/send',
         status: 'error',
         latencyMs,
         request: telegramPayload,

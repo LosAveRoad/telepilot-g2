@@ -9,23 +9,25 @@ export interface RedactionResult {
   matches: RedactionMatch[];
 }
 
+export const REDACTION_GLYPH = '••••';
+
 const REDACTION_RULES: Array<{ kind: RedactionMatch['kind']; pattern: RegExp }> = [
   // API tokens, rollback tokens, GitHub/OpenAI/Telegram-like secrets
   {
     kind: 'secret',
     pattern: /\b(?:sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{10,}|rbk_[A-Za-z0-9_-]{4,}|bot\d{5,}:[A-Za-z0-9_-]{10,}|tok_[A-Za-z0-9_-]{6,})\b/g,
   },
-  // Currency figures like $450,000, $14.2M, €12,500, £90k, 250k USD
+  // Currency figures like $48,000, $14.2M, €12,500, £90k, 250k USD
   {
     kind: 'currency',
     pattern: /(?:[$€£¥]\s?\d[\d,]*(?:\.\d+)?(?:\s?[KMBkmb])?|\b\d[\d,]*(?:\.\d+)?[KMBkmb]?\s?(?:USD|EUR|GBP|USDC|USDT)\b)/g,
   },
-  // Hex wallet / commit hashes (0x... >= 8 chars)
+  // Hex wallet / commit hashes (0x... >= 6 chars)
   {
     kind: 'hex',
     pattern: /\b0x[a-fA-F0-9]{6,}\b/g,
   },
-  // Wire / account / OTP last-4 phrases like "ending 8842", "OTP 492018", "code 883104"
+  // Wire / account / OTP last-4 phrases like "ending 8842", "acct 8842", "OTP 492018", "code 883104"
   {
     kind: 'account',
     pattern: /\b(?:ending|acct|wire|otp|code|pin)\s+#?\d{4,8}\b/gi,
@@ -38,8 +40,8 @@ const REDACTION_RULES: Array<{ kind: RedactionMatch['kind']; pattern: RegExp }> 
 ];
 
 /**
- * Deterministically redacts sensitive financial, credential, and identity fragments
- * for Even G2 Eyes-Only Privacy mode so shoulder-surfers cannot inspect private data.
+ * Deterministically masks sensitive financial, credential, and identity fragments
+ * with sleek typographic dots (`••••`) for Even G2 Eyes-Only Privacy mode.
  */
 export function redactSensitiveText(input: string, masked: boolean): RedactionResult {
   if (!masked || !input) {
@@ -54,9 +56,9 @@ export function redactSensitiveText(input: string, masked: boolean): RedactionRe
       matches.push({ kind: rule.kind, original: match });
       if (rule.kind === 'account') {
         const prefix = match.split(/\s+/)[0];
-        return `${prefix} [REDACTED]`;
+        return `${prefix} ${REDACTION_GLYPH}`;
       }
-      return '[REDACTED]';
+      return REDACTION_GLYPH;
     });
   }
 

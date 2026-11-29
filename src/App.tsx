@@ -1,21 +1,15 @@
 import React, { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react';
-import {
-  BellPlus,
-  Glasses,
-  Radio,
-  RotateCcw,
-  TerminalSquare,
-} from 'lucide-react';
-import { ActionConsole } from './components/ActionConsole';
-import { G2WaveguideCanvas } from './components/G2WaveguideCanvas';
-import { HardwareDeck } from './components/HardwareDeck';
-import { LiveTelegramModal } from './components/LiveTelegramModal';
-import { ProtocolInspector } from './components/ProtocolInspector';
+import { Glasses, MessageSquare, SlidersHorizontal } from 'lucide-react';
+import { GlassesTab } from './components/GlassesTab';
+import { InboxTab } from './components/InboxTab';
+import { SettingsTab } from './components/SettingsTab';
+import { UndoToast } from './components/UndoToast';
 import {
   AudioInputSource,
   EvenHubBridgeController,
   EventSourceType,
   OsEventTypeList,
+  isNativeEvenAppWebView,
 } from './even/bridge';
 import { buildG2Layout } from './even/layout';
 import {
@@ -25,27 +19,35 @@ import {
   telepilotReducer,
 } from './state/telepilotMachine';
 import {
-  createAbortedAuditEntry,
+  checkRelayHealth,
   dispatchTelegramReply,
   pollTelegramThreads,
   type LiveRelayConfig,
 } from './telegram/client';
-import {
-  createInitialDemoThreads,
-  createInjectedUrgentThread,
-} from './telegram/demoData';
+import { createInitialDemoThreads } from './telegram/demoData';
 import type {
   DeviceTelemetry,
   HudRenderSnapshot,
-  SdkAuditEntry,
-  TelegramAuditEntry,
+  MtprotoUser,
+  RelayHealthStatus,
+  TelegramThread,
 } from './types/telepilot';
 import {
-  createSimulatedPcmFrame,
-  parseVoiceIntent,
+  computePcmRmsLevel,
+  concatUint8Arrays,
+  encodePcm16ToWav,
+  startBrowserPcmRecorder,
+  type BrowserMicCaptureHandle,
+} from './voice/pcmWav';
+import {
+  refineVoiceDraftViaRelay,
   startBrowserSpeechCapture,
-  type VoicePreset,
+  transcribeWavViaRelay,
 } from './voice/voiceEngine';
+
+type CompanionTab = 'inbox' | 'glasses' | 'settings';
+
+const IDLE_WAVEFORM = new Array<number>(20).fill(0.06);
 
 export const App: React.FC = () => {
   const [state, dispatch] = useReducer(
@@ -54,37 +56,48 @@ export const App: React.FC = () => {
     () => createInitialState(createInitialDemoThreads()),
   );
 
+  const [activeTab, setActiveTab] = useState<CompanionTab>('inbox');
+  const [openThreadId, setOpenThreadId] = useState<string | null>(null);
+  const [useSampleInbox, setUseSampleInbox] = useState(true);
+  const [bridgeReady, setBridgeReady] = useState(false);
+
   const [device, setDevice] = useState<DeviceTelemetry>({
-    runtimeMode: 'g2_simulator',
+    runtimeMode: isNativeEvenAppWebView() ? 'native_webview' : 'g2_simulator',
     model: 'g2',
     connected: true,
-    batteryLevel: 86,
+    batteryLevel: 88,
     isWearing: true,
     launchSource: 'glassesMenu',
     micActive: false,
     textBrightness: 4,
   });
 
-  const [sdkLogs, setSdkLogs] = useState<SdkAuditEntry[]>([]);
-  const [telegramLogs, setTelegramLogs] = useState<TelegramAuditEntry[]>([]);
-  const [showBounds, setShowBounds] = useState(false);
-  const [inspectorOpen, setInspectorOpen] = useState(false);
-  const [liveModalOpen, setLiveModalOpen] = useState(false);
-  const [incomingFlash, setIncomingFlash] = useState(false);
-  const [liveConfig, setLiveConfig] = useState<LiveRelayConfig>({
-    relayUrl: 'http://127.0.0.1:8787',
-    botToken: '',
-  });
-  const pollOffsetRef = useRef<number | undefined>(undefined);
+  const [relayUrl, setRelayUrl] = useState('http://127.0.0.1:8787');
+  const [botToken, setBotToken] = useState('');
+  const [mtprotoUser, setMtprotoUser] = useState<MtprotoUser | null>(null);
+  const [botUsername, setBotUsername] = useState<string | null>(null);
+  const [relayHealth, setRelayHealth] = useState<RelayHealthStatus | null>(null);
+
+  const [waveformLevels, setWaveformLevels] = useState<number[]>(IDLE_WAVEFORM);
+  const [recordingSeconds, setRecordingSeconds] = useState(0);
 
   const bridgeRef = useRef<EvenHubBridgeController | null>(null);
+  const g2PcmChunksRef = useRef<Uint8Array[]>([]);
+  const browserRecorderRef = useRef<BrowserMicCaptureHandle | null>(null);
   const speechStopRef = useRef<(() => void) | null>(null);
-  const presetTimersRef = useRef<number[]>([]);
+  const latestBrowserTranscriptRef = useRef<string>('');
   const dispatchInFlightRef = useRef(false);
-  const lastLayoutSignatureRef = useRef<string>('');
+  const pollOffsetRef = useRef<number | undefined>(undefined);
+  const lastLayoutSigRef = useRef<string>('');
+  const lastModeRef = useRef<string>('triage');
 
   const activeThread = useMemo(() => getActiveThread(state), [state]);
   const queueIndex = useMemo(() => getActiveThreadIndex(state), [state]);
+
+  const liveConfig: LiveRelayConfig = useMemo(
+    () => ({ relayUrl, botToken }),
+    [relayUrl, botToken],
+  );
 
   const hudSnapshot: HudRenderSnapshot = useMemo(
     () => ({
@@ -107,30 +120,221 @@ export const App: React.FC = () => {
 
   const layout = useMemo(() => buildG2Layout(hudSnapshot), [hudSnapshot]);
 
-  const pushSdkAudit = useCallback((entry: SdkAuditEntry) => {
-    setSdkLogs((prev) => [entry, ...prev].slice(0, 60));
+  const pushWaveformSample = useCallback((level: number) => {
+    setWaveformLevels((prev) => [...prev.slice(1), Math.max(0.08, Math.min(1, level))]);
   }, []);
 
-  const pushTelegramAudit = useCallback((entry: TelegramAuditEntry) => {
-    setTelegramLogs((prev) => [entry, ...prev].slice(0, 40));
-  }, []);
-
-  const clearPresetTimers = useCallback(() => {
-    for (const id of presetTimersRef.current) {
-      window.clearTimeout(id);
+  const refreshRelayHealth = useCallback(async () => {
+    const health = await checkRelayHealth(relayUrl);
+    setRelayHealth(health);
+    if (health.ok && health.mtprotoConnected && health.mtprotoUser) {
+      setMtprotoUser(health.mtprotoUser);
     }
-    presetTimersRef.current = [];
-  }, []);
+  }, [relayUrl]);
 
-  // Initialize real @evenrealities/even_hub_sdk controller once
+  useEffect(() => {
+    if (activeTab === 'settings') {
+      void refreshRelayHealth();
+    }
+  }, [activeTab, refreshRelayHealth]);
+
+  // Apply finalized spoken transcript through `/api/voice/draft` (OpenRouter / OpenAI / deterministic)
+  const applyVoiceTranscript = useCallback(
+    async (transcript: string) => {
+      const cleaned = transcript.trim();
+      if (!cleaned) {
+        dispatch({ type: 'VOICE_STOP' });
+        return;
+      }
+
+      const drafted = await refineVoiceDraftViaRelay(relayUrl, {
+        transcript: cleaned,
+        thread: activeThread,
+      });
+
+      if (drafted.intent === 'cancel') {
+        if (state.armedSend) {
+          dispatch({ type: 'ABORT_ARMED_SEND', reason: 'Cancelled via voice' });
+        } else {
+          dispatch({ type: 'VOICE_STOP' });
+        }
+        return;
+      }
+
+      if (drafted.intent === 'next') {
+        dispatch({ type: 'VOICE_STOP' });
+        dispatch({ type: 'NEXT_THREAD' });
+        return;
+      }
+
+      if (drafted.intent === 'reveal' || drafted.intent === 'hide') {
+        dispatch({ type: 'VOICE_STOP' });
+        dispatch({ type: 'TOGGLE_PRIVACY', masked: drafted.intent === 'hide' });
+        return;
+      }
+
+      const replyText = drafted.replyDraft || cleaned;
+      dispatch({
+        type: 'ARM_REPLY',
+        replyText,
+        via: 'g2_voice',
+      });
+    },
+    [relayUrl, activeThread, state.armedSend],
+  );
+
+  // Finalize G2 Glasses PCM or Browser PCM capture -> Whisper STT -> LLM Draft
+  const finalizeVoiceCapture = useCallback(async () => {
+    void bridgeRef.current?.audioControl(false);
+    speechStopRef.current?.();
+    speechStopRef.current = null;
+
+    let wavBytes: Uint8Array | null = null;
+    if (browserRecorderRef.current) {
+      wavBytes = await browserRecorderRef.current.stop().catch(() => null);
+      browserRecorderRef.current = null;
+    } else if (g2PcmChunksRef.current.length > 0) {
+      const rawPcm = concatUint8Arrays(g2PcmChunksRef.current);
+      g2PcmChunksRef.current = [];
+      wavBytes = encodePcm16ToWav(rawPcm, 16000, 1);
+    }
+
+    setWaveformLevels(IDLE_WAVEFORM);
+    setRecordingSeconds(0);
+
+    const browserFallbackText = latestBrowserTranscriptRef.current.trim();
+    latestBrowserTranscriptRef.current = '';
+
+    if (wavBytes && wavBytes.length > 44) {
+      dispatch({ type: 'VOICE_TRANSCRIBING' });
+      const stt = await transcribeWavViaRelay(relayUrl, wavBytes);
+      if (stt.ok && stt.transcript) {
+        dispatch({
+          type: 'VOICE_INTERIM',
+          transcript: stt.transcript,
+          engine: stt.engine,
+        });
+        await applyVoiceTranscript(stt.transcript);
+        return;
+      }
+
+      if (browserFallbackText) {
+        await applyVoiceTranscript(browserFallbackText);
+        return;
+      }
+
+      dispatch({
+        type: 'VOICE_STOP',
+        errorMessage: stt.error || 'No speech detected',
+      });
+      return;
+    }
+
+    if (browserFallbackText) {
+      await applyVoiceTranscript(browserFallbackText);
+      return;
+    }
+
+    dispatch({ type: 'VOICE_STOP' });
+  }, [relayUrl, applyVoiceTranscript]);
+
+  const finalizeVoiceCaptureRef = useRef(finalizeVoiceCapture);
+  finalizeVoiceCaptureRef.current = finalizeVoiceCapture;
+
+  // Start companion / glasses voice capture
+  const handleStartVoice = useCallback(async () => {
+    g2PcmChunksRef.current = [];
+    latestBrowserTranscriptRef.current = '';
+    setRecordingSeconds(0);
+
+    void bridgeRef.current?.audioControl(true, AudioInputSource.Glasses);
+    dispatch({ type: 'START_VOICE', source: 'browser_pcm' });
+
+    // Start parallel browser SpeechRecognition so live transcripts work even without a Whisper API key
+    const stopSpeech = startBrowserSpeechCapture({
+      onInterim: (text) => {
+        latestBrowserTranscriptRef.current = text;
+        dispatch({ type: 'VOICE_INTERIM', transcript: text, engine: 'browser-speech' });
+      },
+      onFinal: (text) => {
+        latestBrowserTranscriptRef.current = text;
+        dispatch({ type: 'VOICE_INTERIM', transcript: text, engine: 'browser-speech' });
+      },
+      onError: () => {
+        // Silent; PCM -> Whisper remains primary capture path
+      },
+      onEnd: () => {
+        speechStopRef.current = null;
+      },
+    });
+    speechStopRef.current = stopSpeech;
+
+    try {
+      const recorder = await startBrowserPcmRecorder({
+        onPcmChunk: (_pcm, rms) => {
+          pushWaveformSample(rms);
+          dispatch({ type: 'VOICE_PCM_TICK', speakerRole: 'self' });
+        },
+      });
+      browserRecorderRef.current = recorder;
+    } catch (err) {
+      if (!stopSpeech) {
+        void bridgeRef.current?.audioControl(false);
+        dispatch({
+          type: 'VOICE_STOP',
+          errorMessage:
+            err instanceof Error
+              ? err.message
+              : 'Microphone access unavailable — hold G2 temple or allow mic permission',
+        });
+      }
+    }
+  }, [pushWaveformSample]);
+
+  const handleToggleMic = useCallback(() => {
+    if (state.voice.active) {
+      void finalizeVoiceCapture();
+    } else {
+      void handleStartVoice();
+    }
+  }, [state.voice.active, finalizeVoiceCapture, handleStartVoice]);
+
+  // Elapsed timer while recording
+  useEffect(() => {
+    if (!state.voice.active || state.voice.status !== 'listening') return;
+    const id = window.setInterval(() => {
+      setRecordingSeconds((s) => s + 1);
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [state.voice.active, state.voice.status]);
+
+  // Connect official @evenrealities/even_hub_sdk bridge cleanly BEFORE initializing startup page
   useEffect(() => {
     const controller = new EvenHubBridgeController({
-      onAudit: pushSdkAudit,
       onDeviceTelemetry: setDevice,
       onAudioPcm: (audio) => {
+        if (audio.pcmBytes.length > 0) {
+          g2PcmChunksRef.current.push(audio.pcmBytes);
+          pushWaveformSample(computePcmRmsLevel(audio.pcmBytes));
+        }
         dispatch({ type: 'VOICE_PCM_TICK', speakerRole: audio.speakerRole });
       },
       onGesture: (gesture) => {
+        if (gesture.eventType === OsEventTypeList.LONG_PRESS_EVENT) {
+          g2PcmChunksRef.current = [];
+          void controller.audioControl(true, AudioInputSource.Glasses);
+        }
+        if (gesture.eventType === OsEventTypeList.LONG_PRESS_RELEASE_EVENT) {
+          dispatch({
+            type: 'HARDWARE_GESTURE',
+            eventType: gesture.eventType,
+            eventSource: gesture.eventSource,
+            listIndex: gesture.listIndex,
+            menuItemId: gesture.menuItemId,
+          });
+          void finalizeVoiceCaptureRef.current();
+          return;
+        }
         dispatch({
           type: 'HARDWARE_GESTURE',
           eventType: gesture.eventType,
@@ -142,47 +346,60 @@ export const App: React.FC = () => {
     });
 
     bridgeRef.current = controller;
-    void controller.connect();
+    let active = true;
+    void controller.connect().then(() => {
+      if (active) setBridgeReady(true);
+    });
 
     return () => {
-      clearPresetTimers();
+      active = false;
       speechStopRef.current?.();
+      void browserRecorderRef.current?.stop().catch(() => {});
       controller.dispose();
     };
-  }, [pushSdkAudit, clearPresetTimers]);
+  }, [pushWaveformSample]);
 
-  // Synchronize 576x288 layout containers to Even Hub SDK whenever HUD content changes
+  // Synchronize 576×288 G2 LVGL containers with official simulator & firmware rules
   useEffect(() => {
     const bridge = bridgeRef.current;
-    if (!bridge) return;
+    if (!bridge || !bridgeReady) return;
 
+    // Exclude selectedActionIndex during normal triage so Even G2's native ListContainer
+    // highlight bar moves cleanly without resetting to index 0 on every R1 Ring scroll!
     const sig = JSON.stringify({
       mode: hudSnapshot.mode,
       threadId: hudSnapshot.thread?.id,
-      sel: hudSnapshot.selectedActionIndex,
+      msgCount: hudSnapshot.thread?.messages.length ?? 0,
       masked: hudSnapshot.privacyMasked,
       bright: hudSnapshot.brightness,
       sec: hudSnapshot.armedSend?.secondsRemaining,
+      voiceStatus: hudSnapshot.voice.status,
       transcript: hudSnapshot.voice.interimTranscript,
       sentId: hudSnapshot.sentConfirm?.telegramMessageId,
       banner: hudSnapshot.statusBanner,
     });
 
-    if (sig === lastLayoutSignatureRef.current) return;
-    const prevSig = lastLayoutSignatureRef.current;
-    lastLayoutSignatureRef.current = sig;
+    if (sig === lastLayoutSigRef.current) return;
+    const prevMode = lastModeRef.current;
+    lastLayoutSigRef.current = sig;
+    lastModeRef.current = hudSnapshot.mode;
 
     if (!bridge.isStartupInitialized()) {
       void bridge.createStartUpPageContainer(layout.startupContainer);
-    } else if (prevSig && hudSnapshot.mode === 'armed_send') {
-      // Fast delta update during 3s Tap-to-Undo countdown via textContainerUpgrade
-      void bridge.textContainerUpgrade(layout.bodyUpgrade);
-    } else {
-      void bridge.rebuildPageContainer(layout.rebuildContainer);
+      return;
     }
-  }, [layout, hudSnapshot]);
 
-  // Execute live or demo Telegram sendMessage when armedSend hits 0s
+    if (prevMode === 'armed_send' && hudSnapshot.mode === 'armed_send') {
+      // Smooth flicker-free countdown tick via textContainerUpgrade
+      void bridge.textContainerUpgrade(layout.headerUpgrade);
+      void bridge.textContainerUpgrade(layout.bodyUpgrade);
+      return;
+    }
+
+    void bridge.rebuildPageContainer(layout.rebuildContainer);
+  }, [bridgeReady, layout, hudSnapshot]);
+
+  // Execute Telegram reply dispatch when 3s Tap-to-Undo countdown hits 0
   const executeArmedDispatch = useCallback(async () => {
     const armed = state.armedSend;
     if (!armed || dispatchInFlightRef.current) return;
@@ -190,13 +407,13 @@ export const App: React.FC = () => {
 
     const result = await dispatchTelegramReply({
       mode: state.connectionMode,
+      transport: armed.transport,
       chatId: armed.chatId,
       text: armed.replyText,
       replyToMessageId: armed.replyToMessageId,
       liveConfig: state.connectionMode === 'live' ? liveConfig : undefined,
     });
 
-    pushTelegramAudit(result.audit);
     dispatchInFlightRef.current = false;
 
     if (result.ok) {
@@ -211,12 +428,12 @@ export const App: React.FC = () => {
     } else {
       dispatch({
         type: 'ABORT_ARMED_SEND',
-        reason: `Telegram sendMessage error: ${result.error}`,
+        reason: result.error || 'Telegram send failed',
       });
     }
-  }, [state.armedSend, state.connectionMode, liveConfig, pushTelegramAudit]);
+  }, [state.armedSend, state.connectionMode, liveConfig]);
 
-  // 3-Second Tap-to-Undo countdown driver
+  // 3-Second Tap-to-Undo timer driver
   useEffect(() => {
     if (state.mode !== 'armed_send' || !state.armedSend) return;
 
@@ -232,234 +449,53 @@ export const App: React.FC = () => {
     return () => window.clearTimeout(timer);
   }, [state.mode, state.armedSend, executeArmedDispatch]);
 
-  // Auto-advance smoothly 2.4s after confirmed Telegram delivery
+  // Auto-dismiss delivery confirmation cleanly after 1.8s
   useEffect(() => {
     if (state.mode !== 'sent_confirm') return;
     const timer = window.setTimeout(() => {
       dispatch({ type: 'DISMISS_SENT_CONFIRM', advanceQueue: true });
-    }, 2400);
+    }, 1800);
     return () => window.clearTimeout(timer);
   }, [state.mode, state.sentConfirm]);
 
-  // Handle Voice-to-Action parsed intent
-  const applyVoiceTranscript = useCallback(
-    (transcript: string) => {
-      const intent = parseVoiceIntent(transcript, activeThread);
-      void bridgeRef.current?.audioControl(false);
-
-      if (intent.type === 'cancel_send') {
-        if (state.armedSend) {
-          pushTelegramAudit(
-            createAbortedAuditEntry({
-              mode: state.connectionMode,
-              chatId: state.armedSend.chatId,
-              text: state.armedSend.replyText,
-              reason: `Voice abort command: "${intent.rawTranscript}"`,
-            }),
-          );
-          dispatch({
-            type: 'ABORT_ARMED_SEND',
-            reason: `Aborted via voice ("${intent.rawTranscript}")`,
-          });
-        } else {
-          dispatch({ type: 'VOICE_STOP' });
-        }
-        return;
-      }
-
-      if (intent.type === 'next_thread') {
-        dispatch({ type: 'VOICE_STOP' });
-        dispatch({ type: 'NEXT_THREAD' });
-        return;
-      }
-
-      if (intent.type === 'toggle_privacy') {
-        dispatch({ type: 'VOICE_STOP' });
-        dispatch({ type: 'TOGGLE_PRIVACY', masked: !intent.reveal });
-        return;
-      }
-
-      dispatch({
-        type: 'ARM_REPLY',
-        replyText: intent.replyText,
-        via: 'g2_voice',
-      });
-    },
-    [activeThread, state.armedSend, state.connectionMode, pushTelegramAudit],
-  );
-
-  // Open G2 Glasses MIC (Even Hub audioControl) + Browser Web Speech API when available
-  const handleStartLiveVoice = useCallback(() => {
-    clearPresetTimers();
-    speechStopRef.current?.();
-
-    void bridgeRef.current?.audioControl(true, AudioInputSource.Glasses);
-    dispatch({ type: 'START_VOICE', source: 'glasses_mic' });
-
-    // Emit initial synthetic glasses PCM ping in simulator mode for real AudioEvent telemetry
-    bridgeRef.current?.dispatchSimulatedAudioFrame(createSimulatedPcmFrame(1, 320));
-
-    const stopHandle = startBrowserSpeechCapture({
-      onInterim: (text) => dispatch({ type: 'VOICE_INTERIM', transcript: text }),
-      onFinal: (text) => {
-        speechStopRef.current = null;
-        applyVoiceTranscript(text);
-      },
-      onError: (errMsg) => {
-        speechStopRef.current = null;
-        void bridgeRef.current?.audioControl(false);
-        dispatch({ type: 'VOICE_STOP', errorMessage: errMsg });
-      },
-      onEnd: () => {
-        speechStopRef.current = null;
-      },
-    });
-
-    speechStopRef.current = stopHandle;
-  }, [clearPresetTimers, applyVoiceTranscript]);
-
-  const handleStopVoice = useCallback(() => {
-    clearPresetTimers();
-    speechStopRef.current?.();
-    speechStopRef.current = null;
-    void bridgeRef.current?.audioControl(false);
-    dispatch({ type: 'VOICE_STOP' });
-  }, [clearPresetTimers]);
-
-  // One-click realistic G2 Mic PCM Voice Simulation Preset (works headless / without mic)
-  const handleRunVoicePreset = useCallback(
-    (preset: VoicePreset) => {
-      clearPresetTimers();
-      speechStopRef.current?.();
-      speechStopRef.current = null;
-
-      void bridgeRef.current?.audioControl(true, AudioInputSource.Glasses);
-      dispatch({ type: 'START_VOICE', source: 'pcm_sim' });
-
-      const words = preset.transcript.split(/\s+/);
-      const steps = Math.min(4, Math.max(2, Math.ceil(words.length / 3)));
-      const stepMs = Math.round(preset.durationMs / (steps + 1));
-
-      for (let i = 1; i <= steps; i += 1) {
-        const timerId = window.setTimeout(() => {
-          const partialCount = Math.ceil((words.length * i) / steps);
-          const partial = words.slice(0, partialCount).join(' ');
-          bridgeRef.current?.dispatchSimulatedAudioFrame(createSimulatedPcmFrame(i + 1, 320));
-          dispatch({ type: 'VOICE_INTERIM', transcript: partial });
-        }, stepMs * i);
-        presetTimersRef.current.push(timerId);
-      }
-
-      const finalId = window.setTimeout(() => {
-        applyVoiceTranscript(preset.transcript);
-      }, preset.durationMs + 140);
-      presetTimersRef.current.push(finalId);
-    },
-    [clearPresetTimers, applyVoiceTranscript],
-  );
-
-  // Intercept abort so we also append an explicit ABORTED entry in Telegram Audit Trail
-  const handleAbortArmedSend = useCallback(
-    (reason = 'Aborted during 3s Tap-to-Undo window') => {
-      if (state.armedSend) {
-        pushTelegramAudit(
-          createAbortedAuditEntry({
-            mode: state.connectionMode,
-            chatId: state.armedSend.chatId,
-            text: state.armedSend.replyText,
-            reason,
-          }),
-        );
-      }
-      dispatch({ type: 'ABORT_ARMED_SEND', reason });
-    },
-    [state.armedSend, state.connectionMode, pushTelegramAudit],
-  );
-
-  // Route hardware button clicks through EvenHubBridgeController so SDK audit trail records real OsEventTypeList events
-  const handleEmitTouch = useCallback(
-    (eventType: OsEventTypeList, source: EventSourceType) => {
-      if (eventType === OsEventTypeList.LONG_PRESS_EVENT) {
-        bridgeRef.current?.dispatchSimulatedTouch(eventType, source);
-        void bridgeRef.current?.audioControl(true, AudioInputSource.Glasses);
-        return;
-      }
-      if (eventType === OsEventTypeList.DOUBLE_CLICK_EVENT && state.mode === 'armed_send') {
-        bridgeRef.current?.dispatchSimulatedTouch(eventType, source);
-        if (state.armedSend) {
-          pushTelegramAudit(
-            createAbortedAuditEntry({
-              mode: state.connectionMode,
-              chatId: state.armedSend.chatId,
-              text: state.armedSend.replyText,
-              reason: 'Aborted by Even R1/Temple DOUBLE_CLICK_EVENT',
-            }),
-          );
-        }
-        return;
-      }
-      bridgeRef.current?.dispatchSimulatedTouch(eventType, source);
-    },
-    [state.mode, state.armedSend, state.connectionMode, pushTelegramAudit],
-  );
-
-  const handlePollLiveTelegram = useCallback(
-    async (cfg: LiveRelayConfig) => {
-      const res = await pollTelegramThreads(cfg, pollOffsetRef.current);
-      pushTelegramAudit(res.audit);
-      if (res.ok) {
-        if (res.nextOffset) pollOffsetRef.current = res.nextOffset;
-        dispatch({ type: 'MERGE_LIVE_THREADS', threads: res.threads });
-      }
-    },
-    [pushTelegramAudit],
-  );
-
-  const handleInjectUrgentDm = useCallback(() => {
-    const urgent = createInjectedUrgentThread();
-    dispatch({ type: 'INJECT_THREAD', thread: urgent });
-    setIncomingFlash(true);
-    window.setTimeout(() => setIncomingFlash(false), 950);
-  }, []);
-
-  const handleResetDemo = useCallback(() => {
-    clearPresetTimers();
-    speechStopRef.current?.();
-    dispatch({ type: 'RESET_DEMO', threads: createInitialDemoThreads() });
-  }, [clearPresetTimers]);
-
-  // Global keyboard bindings matching Even R1 Ring & G2 Temple ergonomics
+  // Silent keyboard shortcuts matching Even R1 Ring & G2 ergonomics (no UI clutter)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      const tag = (e.target as HTMLElement | null)?.tagName;
-      if (tag === 'INPUT' || tag === 'TEXTAREA' || liveModalOpen) return;
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || target?.isContentEditable) return;
 
       if (e.key === 'ArrowUp') {
         e.preventDefault();
-        handleEmitTouch(OsEventTypeList.SCROLL_TOP_EVENT, EventSourceType.TOUCH_EVENT_FROM_RING);
+        dispatch({ type: 'SCROLL_ACTION', delta: -1 });
       } else if (e.key === 'ArrowDown') {
         e.preventDefault();
-        handleEmitTouch(OsEventTypeList.SCROLL_BOTTOM_EVENT, EventSourceType.TOUCH_EVENT_FROM_RING);
+        dispatch({ type: 'SCROLL_ACTION', delta: 1 });
       } else if (e.key === 'ArrowRight') {
         e.preventDefault();
         dispatch({ type: 'NEXT_THREAD' });
       } else if (e.key === 'ArrowLeft') {
         e.preventDefault();
         dispatch({ type: 'PREV_THREAD' });
-      } else if (e.key === 'Enter' || e.key === ' ') {
+      } else if (e.key === 'Enter') {
         e.preventDefault();
-        handleEmitTouch(OsEventTypeList.CLICK_EVENT, EventSourceType.TOUCH_EVENT_FROM_RING);
+        dispatch({
+          type: 'HARDWARE_GESTURE',
+          eventType: OsEventTypeList.CLICK_EVENT,
+          eventSource: EventSourceType.TOUCH_EVENT_FROM_RING,
+        });
       } else if (e.key === 'Escape') {
         e.preventDefault();
         if (state.mode === 'armed_send') {
-          handleAbortArmedSend('Aborted via Esc key');
+          dispatch({ type: 'ABORT_ARMED_SEND', reason: 'Send cancelled' });
         } else if (state.mode === 'voice_capture') {
-          handleStopVoice();
+          void finalizeVoiceCapture();
+        } else {
+          dispatch({ type: 'TOGGLE_PRIVACY' });
         }
       } else if (e.key.toLowerCase() === 'v') {
         e.preventDefault();
-        if (state.voice.active) handleStopVoice();
-        else handleStartLiveVoice();
+        handleToggleMic();
       } else if (e.key.toLowerCase() === 'p') {
         e.preventDefault();
         dispatch({ type: 'TOGGLE_PRIVACY' });
@@ -468,157 +504,242 @@ export const App: React.FC = () => {
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [
-    liveModalOpen,
-    state.mode,
-    state.voice.active,
-    handleEmitTouch,
-    handleAbortArmedSend,
-    handleStopVoice,
-    handleStartLiveVoice,
-  ]);
+  }, [state.mode, finalizeVoiceCapture, handleToggleMic]);
+
+  const handleToggleSampleInbox = useCallback(
+    (enabled: boolean) => {
+      setUseSampleInbox(enabled);
+      if (state.connectionMode === 'demo') {
+        dispatch({
+          type: 'SET_THREADS',
+          threads: enabled ? createInitialDemoThreads() : [],
+        });
+        setOpenThreadId(null);
+      }
+    },
+    [state.connectionMode],
+  );
+
+  const handleMtprotoConnected = useCallback(
+    (user: MtprotoUser, threads: TelegramThread[]) => {
+      setMtprotoUser(user);
+      dispatch({ type: 'SET_CONNECTION_MODE', mode: 'live', transport: 'mtproto' });
+      if (threads.length > 0) {
+        dispatch({ type: 'MERGE_LIVE_THREADS', threads, replaceDemo: true });
+      }
+    },
+    [],
+  );
+
+  const handleMtprotoDisconnected = useCallback(() => {
+    setMtprotoUser(null);
+    dispatch({ type: 'SET_CONNECTION_MODE', mode: 'demo' });
+    dispatch({
+      type: 'SET_THREADS',
+      threads: useSampleInbox ? createInitialDemoThreads() : [],
+    });
+  }, [useSampleInbox]);
+
+  const handleBotPoll = useCallback(async (cfg: LiveRelayConfig) => {
+    const res = await pollTelegramThreads(cfg, pollOffsetRef.current);
+    if (res.ok) {
+      if (res.nextOffset) pollOffsetRef.current = res.nextOffset;
+      if (res.threads.length > 0) {
+        dispatch({ type: 'MERGE_LIVE_THREADS', threads: res.threads, replaceDemo: true });
+      }
+    }
+  }, []);
+
+  const handleBotConnected = useCallback(
+    async (username: string) => {
+      setBotUsername(username);
+      dispatch({ type: 'SET_CONNECTION_MODE', mode: 'live', transport: 'bot' });
+      await handleBotPoll({ relayUrl, botToken });
+    },
+    [relayUrl, botToken, handleBotPoll],
+  );
+
+  const handleBotDisconnected = useCallback(() => {
+    setBotUsername(null);
+    dispatch({ type: 'SET_CONNECTION_MODE', mode: 'demo' });
+    dispatch({
+      type: 'SET_THREADS',
+      threads: useSampleInbox ? createInitialDemoThreads() : [],
+    });
+  }, [useSampleInbox]);
+
+  const unreadTotal = useMemo(
+    () => state.threads.reduce((acc, t) => acc + (t.status === 'pending' ? t.unreadCount : 0), 0),
+    [state.threads],
+  );
+
+  const sttLabel = !relayHealth?.ok
+    ? 'Browser Speech'
+    : relayHealth.sttEngine === 'groq'
+      ? 'Groq Whisper'
+      : relayHealth.sttEngine === 'openai'
+        ? 'OpenAI Whisper'
+        : 'Whisper / Speech';
+
+  const isNative = device.runtimeMode === 'native_webview';
+  const showMainHeader = !(activeTab === 'inbox' && openThreadId !== null);
 
   return (
-    <div className="app-shell">
-      <header className="top-bar">
-        <div className="brand-cluster">
-          <div className="brand-mark" aria-hidden="true">
-            <Glasses size={18} />
-          </div>
-          <div>
-            <h1 className="brand-name">TelePilot G2</h1>
-            <p className="brand-tagline">
-              One-Glance Read &amp; Write Telegram Copilot · Even Realities G2
-            </p>
-          </div>
-        </div>
+    <div className={`companion-stage ${isNative ? 'is-native-webview' : ''}`}>
+      <div className="companion-shell">
+        {showMainHeader && (
+          <header className="nav-header">
+            <div className="nav-title-group">
+              <h1 className="nav-title">
+                {activeTab === 'inbox'
+                  ? 'TelePilot'
+                  : activeTab === 'glasses'
+                    ? 'Even G2'
+                    : 'Settings'}
+              </h1>
+              {activeTab === 'inbox' && <span className="nav-chip">G2</span>}
+            </div>
 
-        <div className="top-actions">
-          <span className="runtime-pill" data-native={device.runtimeMode === 'native_webview' ? 'true' : 'false'}>
-            <span className="runtime-dot" />
-            {device.runtimeMode === 'native_webview' ? 'EVEN G2 NATIVE' : 'G2 SIMULATOR · 576×288'}
-          </span>
+            <button
+              type="button"
+              className="status-pill tabular"
+              onClick={() => setActiveTab('glasses')}
+            >
+              <span className={`status-dot ${device.connected ? '' : 'is-muted'}`} />
+              <span>G2 · {device.batteryLevel}%</span>
+            </button>
+          </header>
+        )}
 
-          <button
-            type="button"
-            className={`top-btn ${state.connectionMode === 'live' ? 'top-btn-emerald' : ''}`}
-            onClick={() => setLiveModalOpen(true)}
-          >
-            <Radio size={14} />
-            {state.connectionMode === 'live' ? 'Live Telegram Bot' : 'Demo Mode · Connect Bot'}
-          </button>
-
-          <button type="button" className="top-btn" onClick={handleInjectUrgentDm}>
-            <BellPlus size={14} />
-            Inject Urgent DM
-          </button>
-
-          <button
-            type="button"
-            className="top-btn top-btn-ghost"
-            onClick={handleResetDemo}
-            title="Reset demo priority queue"
-          >
-            <RotateCcw size={14} />
-          </button>
-
-          <button
-            type="button"
-            className={`top-btn ${inspectorOpen ? 'top-btn-emerald' : ''}`}
-            onClick={() => setInspectorOpen((prev) => !prev)}
-          >
-            <TerminalSquare size={14} />
-            SDK Audit ({sdkLogs.length})
-          </button>
-        </div>
-      </header>
-
-      <main className="studio-main">
-        <div className="hero-column">
-          <G2WaveguideCanvas
-            snapshot={hudSnapshot}
-            layout={layout}
-            showBounds={showBounds}
-            incomingFlash={incomingFlash}
-            onSelectAction={(idx) => dispatch({ type: 'SET_ACTION_INDEX', index: idx })}
-            onTriggerAction={(idx) => {
-              dispatch({ type: 'SET_ACTION_INDEX', index: idx });
-              handleEmitTouch(
-                OsEventTypeList.CLICK_EVENT,
-                EventSourceType.TOUCH_EVENT_FROM_RING,
-              );
-            }}
-          />
-
-          <HardwareDeck
-            brightness={state.brightness}
+        {activeTab === 'inbox' && (
+          <InboxTab
+            threads={state.threads}
+            activeG2Thread={activeThread}
+            openThreadId={openThreadId}
             privacyMasked={state.privacyMasked}
-            showBounds={showBounds}
-            micActive={state.voice.active}
-            lastGestureLabel={state.lastGestureLabel}
-            onEmitTouch={handleEmitTouch}
+            voice={state.voice}
+            connectionMode={state.connectionMode}
+            onOpenThread={setOpenThreadId}
+            onPinToG2={(id) => dispatch({ type: 'SELECT_THREAD', threadId: id })}
+            onNextG2Thread={() => dispatch({ type: 'NEXT_THREAD' })}
+            onTogglePrivacy={() => dispatch({ type: 'TOGGLE_PRIVACY' })}
+            onSendReply={(threadId, text) =>
+              dispatch({ type: 'ARM_REPLY', threadId, replyText: text, via: 'companion' })
+            }
+            onToggleMic={handleToggleMic}
+            onOpenSettings={() => setActiveTab('settings')}
+          />
+        )}
+
+        {activeTab === 'glasses' && (
+          <GlassesTab
+            device={device}
+            layout={layout}
+            voice={state.voice}
+            waveformLevels={waveformLevels}
+            recordingSeconds={recordingSeconds}
+            privacyMasked={state.privacyMasked}
+            undoGuardEnabled={state.undoGuardEnabled}
+            brightness={state.brightness}
+            sttEngineLabel={sttLabel}
+            onPrevThread={() => dispatch({ type: 'PREV_THREAD' })}
+            onNextThread={() => dispatch({ type: 'NEXT_THREAD' })}
+            onTriggerOpticalAction={(idx) => {
+              dispatch({ type: 'SET_ACTION_INDEX', index: idx });
+              const act = activeThread?.actions[idx];
+              if (state.mode === 'triage' && act?.kind === 'voice_reply') {
+                void handleStartVoice();
+                return;
+              }
+              dispatch({
+                type: 'HARDWARE_GESTURE',
+                eventType: OsEventTypeList.CLICK_EVENT,
+                eventSource: EventSourceType.TOUCH_EVENT_FROM_RING,
+                listIndex: idx,
+              });
+            }}
+            onToggleMic={handleToggleMic}
+            onTogglePrivacy={() => dispatch({ type: 'TOGGLE_PRIVACY' })}
+            onToggleUndoGuard={() => dispatch({ type: 'TOGGLE_UNDO_GUARD' })}
             onSetBrightness={(lvl) => {
               dispatch({ type: 'SET_BRIGHTNESS', brightness: lvl });
               bridgeRef.current?.setBrightnessTelemetry(lvl);
             }}
-            onTogglePrivacy={() => dispatch({ type: 'TOGGLE_PRIVACY' })}
-            onToggleBounds={() => setShowBounds((prev) => !prev)}
           />
-        </div>
+        )}
 
-        <ActionConsole
-          threads={state.threads}
-          activeThread={activeThread}
-          selectedActionIndex={state.selectedActionIndex}
-          mode={state.mode}
-          privacyMasked={state.privacyMasked}
-          armedSend={state.armedSend}
-          voice={state.voice}
-          lastAbortedDraft={state.lastAbortedDraft}
-          onSelectThread={(threadId) => dispatch({ type: 'SELECT_THREAD', threadId })}
-          onSelectAndTriggerAction={(idx) => {
-            dispatch({ type: 'SET_ACTION_INDEX', index: idx });
-            const act = activeThread?.actions[idx];
-            if (act?.kind === 'voice_reply') {
-              handleStartLiveVoice();
-              return;
+        {activeTab === 'settings' && (
+          <SettingsTab
+            relayUrl={relayUrl}
+            botToken={botToken}
+            connectionMode={state.connectionMode}
+            liveTransport={state.liveTransport}
+            mtprotoUser={mtprotoUser}
+            botUsername={botUsername}
+            relayHealth={relayHealth}
+            useSampleInbox={useSampleInbox}
+            onChangeRelayUrl={setRelayUrl}
+            onChangeBotToken={setBotToken}
+            onRefreshHealth={refreshRelayHealth}
+            onMtprotoConnected={handleMtprotoConnected}
+            onMtprotoDisconnected={handleMtprotoDisconnected}
+            onBotConnected={handleBotConnected}
+            onBotPoll={handleBotPoll}
+            onBotDisconnected={handleBotDisconnected}
+            onToggleSampleInbox={handleToggleSampleInbox}
+          />
+        )}
+
+        {state.mode === 'armed_send' && state.armedSend && (
+          <UndoToast
+            armedSend={state.armedSend}
+            onCancel={() =>
+              dispatch({ type: 'ABORT_ARMED_SEND', reason: 'Send cancelled' })
             }
-            handleEmitTouch(
-              OsEventTypeList.CLICK_EVENT,
-              EventSourceType.TOUCH_EVENT_FROM_RING,
-            );
-          }}
-          onStartLiveVoice={handleStartLiveVoice}
-          onStopVoice={handleStopVoice}
-          onRunVoicePreset={handleRunVoicePreset}
-          onArmCustomReply={(text) =>
-            dispatch({ type: 'ARM_REPLY', replyText: text, via: 'g2_ring' })
-          }
-          onAbortArmedSend={() => handleAbortArmedSend('Aborted from Safety Guard button')}
-          onSendArmedNow={() => {
-            void executeArmedDispatch();
-          }}
-          onTogglePrivacy={() => dispatch({ type: 'TOGGLE_PRIVACY' })}
-        />
-      </main>
+            onSendNow={() => {
+              void executeArmedDispatch();
+            }}
+          />
+        )}
 
-      <ProtocolInspector
-        open={inspectorOpen}
-        onToggle={() => setInspectorOpen((prev) => !prev)}
-        sdkLogs={sdkLogs}
-        telegramLogs={telegramLogs}
-        layout={layout}
-      />
+        <nav className="tab-bar" aria-label="Primary navigation">
+          <button
+            type="button"
+            className={`tab-item ${activeTab === 'inbox' ? 'is-active' : ''}`}
+            onClick={() => setActiveTab('inbox')}
+          >
+            <span className="tab-icon-wrap">
+              <MessageSquare size={20} strokeWidth={1.9} />
+              {unreadTotal > 0 && (
+                <span className="tab-badge tabular">{unreadTotal > 9 ? '9+' : unreadTotal}</span>
+              )}
+            </span>
+            <span>Inbox</span>
+          </button>
 
-      <LiveTelegramModal
-        open={liveModalOpen}
-        connectionMode={state.connectionMode}
-        liveConfig={liveConfig}
-        onClose={() => setLiveModalOpen(false)}
-        onUpdateConfig={setLiveConfig}
-        onSwitchMode={(mode) => dispatch({ type: 'SET_CONNECTION_MODE', mode })}
-        onPollNow={handlePollLiveTelegram}
-      />
+          <button
+            type="button"
+            className={`tab-item ${activeTab === 'glasses' ? 'is-active' : ''}`}
+            onClick={() => setActiveTab('glasses')}
+          >
+            <span className="tab-icon-wrap">
+              <Glasses size={20} strokeWidth={1.9} />
+            </span>
+            <span>Glasses</span>
+          </button>
+
+          <button
+            type="button"
+            className={`tab-item ${activeTab === 'settings' ? 'is-active' : ''}`}
+            onClick={() => setActiveTab('settings')}
+          >
+            <span className="tab-icon-wrap">
+              <SlidersHorizontal size={20} strokeWidth={1.9} />
+            </span>
+            <span>Settings</span>
+          </button>
+        </nav>
+      </div>
     </div>
   );
 };

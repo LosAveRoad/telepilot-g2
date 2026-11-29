@@ -27,10 +27,12 @@ export interface NormalizedGestureEvent {
   listIndex?: number;
   listItemName?: string;
   menuItemId?: number;
+  fromNativeHost?: boolean;
   rawEvent: EvenHubEvent;
 }
 
 export interface AudioPcmSignal {
+  pcmBytes: Uint8Array;
   byteLength: number;
   source: AudioInputSource;
   speakerRole: AudioSpeakerRole;
@@ -65,6 +67,21 @@ export function isNativeEvenAppWebView(): boolean {
     window.flutter_inappwebview &&
       typeof window.flutter_inappwebview.callHandler === 'function',
   );
+}
+
+/**
+ * Waits briefly for WebView host injection (e.g. EvenHub Simulator WKWebView / Even App Flutter WebView)
+ * before deciding whether a native host bridge is present.
+ */
+async function detectNativeHostWithGrace(timeoutMs = 180): Promise<boolean> {
+  if (isNativeEvenAppWebView()) return true;
+  if (typeof window === 'undefined') return false;
+  const started = Date.now();
+  while (Date.now() - started < timeoutMs) {
+    await new Promise((r) => setTimeout(r, 30));
+    if (isNativeEvenAppWebView()) return true;
+  }
+  return false;
 }
 
 export function describeEventSource(source?: EventSourceType): string {
@@ -104,21 +121,22 @@ export function describeOsEventType(eventType?: OsEventTypeList): string {
 }
 
 /**
- * Real @evenrealities/even_hub_sdk controller.
- * - Native Even App WebView: awaits waitForEvenAppBridge() and sends live PB container/audio calls.
- * - Browser / Simulator: validates every container with validateEvenHubPageContainer() and routes
- *   simulated R1 Ring / G2 Temple / Audio PCM frames through evenHubEventFromJson().
+ * Real @evenrealities/even_hub_sdk@0.0.16 bridge controller.
+ * - Inside Even App WebView or official @evenrealities/evenhub-simulator@0.9.5:
+ *   awaits waitForEvenAppBridge(), sends validated LVGL containers, receives live R1/G2 input & 16kHz PCM audio frames.
+ * - Standalone browser: validates every container locally with validateEvenHubPageContainer() with zero errors.
  */
 export class EvenHubBridgeController {
   private bridge: EvenAppBridge | null = null;
   private listeners: BridgeListeners = {};
   private unsubscribers: Array<() => void> = [];
   private startupInitialized = false;
+  private bridgeConnected = false;
   private telemetry: DeviceTelemetry = {
     runtimeMode: 'g2_simulator',
     model: 'g2',
     connected: true,
-    batteryLevel: 86,
+    batteryLevel: 88,
     isWearing: true,
     launchSource: 'glassesMenu',
     micActive: false,
@@ -139,6 +157,14 @@ export class EvenHubBridgeController {
 
   public isStartupInitialized(): boolean {
     return this.startupInitialized;
+  }
+
+  public isBridgeConnected(): boolean {
+    return this.bridgeConnected;
+  }
+
+  public isNativeHostAttached(): boolean {
+    return this.bridge !== null;
   }
 
   private emitAudit(
@@ -163,11 +189,8 @@ export class EvenHubBridgeController {
     this.listeners.onDeviceTelemetry?.({ ...this.telemetry });
   }
 
-  /**
-   * Initializes bridge connection. Auto-detects `window.flutter_inappwebview`.
-   */
   public async connect(): Promise<DeviceTelemetry> {
-    const isNative = isNativeEvenAppWebView();
+    const isNative = await detectNativeHostWithGrace(180);
     const runtimeMode: BridgeRuntimeMode = isNative ? 'native_webview' : 'g2_simulator';
     this.telemetry = { ...this.telemetry, runtimeMode };
 
@@ -179,7 +202,7 @@ export class EvenHubBridgeController {
         this.emitAudit(
           'APP -> G2',
           'waitForEvenAppBridge',
-          'Attached to native Even App WebView bridge (flutter_inappwebview)',
+          'Attached to Even Hub WebView bridge (flutter_inappwebview)',
           true,
           { runtimeMode: 'native_webview', sdkVersion: '0.0.16' },
         );
@@ -195,7 +218,7 @@ export class EvenHubBridgeController {
                   ? 'ring1'
                   : 'g2',
             connected: device.status.connectType === DeviceConnectType.Connected,
-            batteryLevel: device.status.batteryLevel ?? 86,
+            batteryLevel: device.status.batteryLevel ?? 88,
             isWearing: device.status.isWearing ?? true,
           };
         }
@@ -208,29 +231,15 @@ export class EvenHubBridgeController {
             isWearing: status.isWearing ?? this.telemetry.isWearing,
           };
           this.emitTelemetry();
-          this.emitAudit(
-            'G2 -> APP',
-            'onDeviceStatusChanged',
-            `BLE=${status.connectType} Battery=${status.batteryLevel ?? '?'}%`,
-            true,
-            status.toJson(),
-          );
         });
 
         const unsubLaunch = bridge.onLaunchSource((source) => {
           this.telemetry = { ...this.telemetry, launchSource: source };
           this.emitTelemetry();
-          this.emitAudit(
-            'G2 -> APP',
-            'onLaunchSource',
-            `Opened from ${source}`,
-            true,
-            { launchSource: source },
-          );
         });
 
         const unsubHub = bridge.onEvenHubEvent((event) => {
-          this.handleIncomingEvenHubEvent(event);
+          this.handleIncomingEvenHubEvent(event, true);
         });
 
         this.unsubscribers.push(unsubStatus, unsubLaunch, unsubHub);
@@ -240,7 +249,7 @@ export class EvenHubBridgeController {
         this.emitAudit(
           'APP -> G2',
           'waitForEvenAppBridge',
-          `Native bridge unavailable, using G2 Simulator (${err instanceof Error ? err.message : 'fallback'})`,
+          `Native bridge fallback (${err instanceof Error ? err.message : 'unavailable'})`,
           true,
           { runtimeMode: 'g2_simulator' },
         );
@@ -249,17 +258,13 @@ export class EvenHubBridgeController {
       this.emitAudit(
         'APP -> G2',
         'EvenAppBridge.init',
-        'Even G2 Optical Simulator Mode active (no flutter_inappwebview detected)',
+        'Standalone Companion Mode (validated Even Hub SDK payloads)',
         true,
-        {
-          runtimeMode: 'g2_simulator',
-          resolution: '576x288',
-          sdkVersion: '0.0.16',
-          pretextVersion: '0.1.4',
-        },
+        { runtimeMode: 'g2_simulator', sdkVersion: '0.0.16' },
       );
     }
 
+    this.bridgeConnected = true;
     this.emitTelemetry();
     return this.getTelemetry();
   }
@@ -290,7 +295,7 @@ export class EvenHubBridgeController {
     this.emitAudit(
       'APP -> G2',
       'createStartUpPageContainer',
-      `Initialized ${container.containerTotalNum ?? 0} containers (576×288 LVGL + contextual menu) -> result=${result}`,
+      `Initialized ${container.containerTotalNum ?? 0} containers -> result=${result}`,
       result === StartUpPageCreateResult.success,
       jsonPayload,
     );
@@ -322,7 +327,7 @@ export class EvenHubBridgeController {
     this.emitAudit(
       'APP -> G2',
       'rebuildPageContainer',
-      `Rebuilt ${container.containerTotalNum ?? 0} G2 containers (zOrder 1..4)`,
+      `Rebuilt ${container.containerTotalNum ?? 0} G2 containers`,
       ok,
       jsonPayload,
     );
@@ -341,7 +346,7 @@ export class EvenHubBridgeController {
     this.emitAudit(
       'APP -> G2',
       'textContainerUpgrade',
-      `Patched container #${upgrade.containerID} (${upgrade.containerName ?? 'text'}) brightness=${upgrade.textColor ?? 'keep'}`,
+      `Updated container #${upgrade.containerID}`,
       ok,
       jsonPayload,
     );
@@ -363,7 +368,7 @@ export class EvenHubBridgeController {
     this.emitAudit(
       'APP -> G2',
       'audioControl',
-      `${isOpen ? 'Opened' : 'Closed'} ${source === AudioInputSource.Glasses ? 'Even G2 Glasses MIC' : 'Phone MIC'}`,
+      `${isOpen ? 'Opened' : 'Closed'} ${source === AudioInputSource.Glasses ? 'G2 Glasses Mic' : 'Phone Mic'}`,
       ok,
       { isOpen, source },
     );
@@ -375,10 +380,6 @@ export class EvenHubBridgeController {
     this.emitTelemetry();
   }
 
-  /**
-   * Simulates an inbound EvenHub PB touch/gesture event from Even R1 Ring or G2 Temples,
-   * parsed via the real SDK `evenHubEventFromJson()` so native and simulator paths share 100% logic.
-   */
   public dispatchSimulatedTouch(
     eventType: OsEventTypeList,
     eventSource: EventSourceType = EventSourceType.TOUCH_EVENT_FROM_RING,
@@ -390,7 +391,7 @@ export class EvenHubBridgeController {
         eventSource,
       },
     });
-    this.handleIncomingEvenHubEvent(parsed);
+    this.handleIncomingEvenHubEvent(parsed, false);
     return parsed;
   }
 
@@ -399,61 +400,45 @@ export class EvenHubBridgeController {
       type: 'menuItemClickEvent',
       jsonData: { itemID },
     });
-    this.handleIncomingEvenHubEvent(parsed);
+    this.handleIncomingEvenHubEvent(parsed, false);
     return parsed;
   }
 
-  public dispatchSimulatedAudioFrame(pcmBytes: number[]): EvenHubEvent {
+  public dispatchSimulatedAudioFrame(pcmBytes: number[] | Uint8Array): EvenHubEvent {
+    const rawArr = pcmBytes instanceof Uint8Array ? Array.from(pcmBytes) : pcmBytes;
     const parsed = evenHubEventFromJson({
       type: 'audioEvent',
       jsonData: {
-        audioPcm: pcmBytes,
+        audioPcm: rawArr,
         source: AudioInputSource.Glasses,
         direction: 12,
         speakerRole: AudioSpeakerRole.Self,
       },
     });
-    this.handleIncomingEvenHubEvent(parsed);
+    this.handleIncomingEvenHubEvent(parsed, false);
     return parsed;
   }
 
-  public handleIncomingEvenHubEvent(event: EvenHubEvent): void {
+  public handleIncomingEvenHubEvent(event: EvenHubEvent, fromNativeHost = false): void {
     if (event.audioEvent) {
       const audio = event.audioEvent;
       this.listeners.onAudioPcm?.({
+        pcmBytes: audio.audioPcm,
         byteLength: audio.audioPcm.length,
         source: audio.source,
         speakerRole: audio.speakerRole,
         direction: audio.direction,
       });
-      this.emitAudit(
-        'G2 -> APP',
-        'onEvenHubEvent(audioEvent)',
-        `PCM ${audio.audioPcm.length}B · source=${audio.source} · speaker=${audio.speakerRole}`,
-        true,
-        {
-          bytes: audio.audioPcm.length,
-          source: audio.source,
-          speakerRole: audio.speakerRole,
-          direction: audio.direction,
-        },
-      );
       return;
     }
 
     if (event.menuItemClickEvent && event.menuItemClickEvent.itemID !== undefined) {
       const itemID = event.menuItemClickEvent.itemID;
-      this.emitAudit(
-        'G2 -> APP',
-        'onEvenHubEvent(menuItemClickEvent)',
-        `Contextual menu itemID=${itemID}`,
-        true,
-        event.menuItemClickEvent.toJson(),
-      );
       this.listeners.onGesture?.({
         eventType: OsEventTypeList.CLICK_EVENT,
         eventSource: EventSourceType.TOUCH_EVENT_FROM_RING,
         menuItemId: itemID,
+        fromNativeHost,
         rawEvent: event,
       });
       return;
@@ -461,18 +446,12 @@ export class EvenHubBridgeController {
 
     if (event.listEvent) {
       const evType = event.listEvent.eventType ?? OsEventTypeList.CLICK_EVENT;
-      this.emitAudit(
-        'G2 -> APP',
-        'onEvenHubEvent(listEvent)',
-        `${describeOsEventType(evType)} · item[${event.listEvent.currentSelectItemIndex ?? 0}]=${event.listEvent.currentSelectItemName ?? ''}`,
-        true,
-        event.listEvent.toJson(),
-      );
       this.listeners.onGesture?.({
         eventType: evType,
         eventSource: EventSourceType.TOUCH_EVENT_FROM_RING,
         listIndex: event.listEvent.currentSelectItemIndex,
         listItemName: event.listEvent.currentSelectItemName,
+        fromNativeHost,
         rawEvent: event,
       });
       return;
@@ -482,16 +461,10 @@ export class EvenHubBridgeController {
       const evType = event.sysEvent.eventType;
       const evSource =
         event.sysEvent.eventSource ?? EventSourceType.TOUCH_EVENT_FROM_RING;
-      this.emitAudit(
-        'G2 -> APP',
-        'onEvenHubEvent(sysEvent)',
-        `${describeOsEventType(evType)} from ${describeEventSource(evSource)}`,
-        true,
-        event.sysEvent.toJson(),
-      );
       this.listeners.onGesture?.({
         eventType: evType,
         eventSource: evSource,
+        fromNativeHost,
         rawEvent: event,
       });
       return;
@@ -499,16 +472,10 @@ export class EvenHubBridgeController {
 
     if (event.textEvent && event.textEvent.eventType !== undefined) {
       const evType = event.textEvent.eventType;
-      this.emitAudit(
-        'G2 -> APP',
-        'onEvenHubEvent(textEvent)',
-        `${describeOsEventType(evType)} on ${event.textEvent.containerName ?? 'text'}`,
-        true,
-        event.textEvent.toJson(),
-      );
       this.listeners.onGesture?.({
         eventType: evType,
         eventSource: EventSourceType.TOUCH_EVENT_FROM_GLASSES_R,
+        fromNativeHost,
         rawEvent: event,
       });
     }

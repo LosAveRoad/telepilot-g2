@@ -5,6 +5,7 @@ import type {
   HudMode,
   SentConfirmState,
   TelegramThread,
+  TelegramTransport,
   VoiceSessionState,
 } from '../types/telepilot';
 
@@ -16,8 +17,10 @@ export interface TelePilotState {
   selectedActionIndex: number;
   mode: HudMode;
   privacyMasked: boolean;
+  undoGuardEnabled: boolean;
   brightness: 0 | 1 | 2 | 3 | 4;
   connectionMode: 'demo' | 'live';
+  liveTransport: 'mtproto' | 'bot';
   armedSend: ArmedSendState | null;
   sentConfirm: SentConfirmState | null;
   voice: VoiceSessionState;
@@ -35,7 +38,8 @@ export type TelePilotAction =
   | {
       type: 'ARM_REPLY';
       replyText: string;
-      via: 'g2_ring' | 'g2_voice' | 'g2_temple';
+      via: 'g2_ring' | 'g2_voice' | 'g2_temple' | 'companion';
+      threadId?: string;
     }
   | { type: 'TICK_ARMED_SEND' }
   | { type: 'ABORT_ARMED_SEND'; reason?: string }
@@ -44,19 +48,21 @@ export type TelePilotAction =
       threadId: string;
       replyText: string;
       telegramMessageId: number;
-      via: 'g2_ring' | 'g2_voice' | 'g2_temple';
+      via: 'g2_ring' | 'g2_voice' | 'g2_temple' | 'companion';
       mode: 'demo' | 'live';
     }
   | { type: 'DISMISS_SENT_CONFIRM'; advanceQueue?: boolean }
   | { type: 'TOGGLE_PRIVACY'; masked?: boolean }
+  | { type: 'TOGGLE_UNDO_GUARD'; enabled?: boolean }
   | { type: 'SET_BRIGHTNESS'; brightness: 0 | 1 | 2 | 3 | 4 }
-  | { type: 'SET_CONNECTION_MODE'; mode: 'demo' | 'live' }
+  | { type: 'SET_CONNECTION_MODE'; mode: 'demo' | 'live'; transport?: 'mtproto' | 'bot' }
   | { type: 'START_VOICE'; source: VoiceSessionState['source'] }
-  | { type: 'VOICE_INTERIM'; transcript: string }
+  | { type: 'VOICE_TRANSCRIBING' }
+  | { type: 'VOICE_INTERIM'; transcript: string; engine?: string }
   | { type: 'VOICE_PCM_TICK'; speakerRole?: VoiceSessionState['speakerRole'] }
   | { type: 'VOICE_STOP'; errorMessage?: string }
-  | { type: 'INJECT_THREAD'; thread: TelegramThread }
-  | { type: 'MERGE_LIVE_THREADS'; threads: TelegramThread[] }
+  | { type: 'SET_THREADS'; threads: TelegramThread[]; statusBanner?: string | null }
+  | { type: 'MERGE_LIVE_THREADS'; threads: TelegramThread[]; replaceDemo?: boolean }
   | { type: 'RESET_DEMO'; threads: TelegramThread[] }
   | {
       type: 'HARDWARE_GESTURE';
@@ -85,14 +91,16 @@ export function createInitialState(threads: TelegramThread[]): TelePilotState {
     selectedActionIndex: 0,
     mode: 'triage',
     privacyMasked: true,
+    undoGuardEnabled: true,
     brightness: 4,
     connectionMode: 'demo',
+    liveTransport: 'mtproto',
     armedSend: null,
     sentConfirm: null,
     voice: createInitialVoiceState(),
     statusBanner: null,
     lastAbortedDraft: null,
-    lastGestureLabel: 'G2 Waveguide Ready',
+    lastGestureLabel: 'G2 Connected',
   };
 }
 
@@ -128,6 +136,11 @@ function getCurrentActionCount(state: TelePilotState): number {
   return Math.max(1, getActiveThread(state)?.actions.length ?? 1);
 }
 
+function resolveTransportForThread(state: TelePilotState, thread: TelegramThread): TelegramTransport {
+  if (state.connectionMode === 'demo') return 'demo';
+  return thread.transport && thread.transport !== 'demo' ? thread.transport : state.liveTransport;
+}
+
 function confirmSelectedAction(
   state: TelePilotState,
   via: 'g2_ring' | 'g2_voice' | 'g2_temple',
@@ -136,13 +149,13 @@ function confirmSelectedAction(
     if (state.selectedActionIndex === 0) {
       return telepilotReducer(state, {
         type: 'ABORT_ARMED_SEND',
-        reason: 'Aborted from G2 safety guard',
+        reason: 'Cancelled send',
       });
     }
     return {
       ...state,
       armedSend: { ...state.armedSend, secondsRemaining: 0 },
-      lastGestureLabel: 'Dispatching immediately',
+      lastGestureLabel: 'Sending now',
     };
   }
 
@@ -154,7 +167,7 @@ function confirmSelectedAction(
         mode: 'triage',
         selectedActionIndex: 0,
         voice: createInitialVoiceState(),
-        statusBanner: 'Voice capture cancelled',
+        statusBanner: null,
         lastGestureLabel: 'Voice cancelled',
       };
     }
@@ -188,11 +201,11 @@ function confirmSelectedAction(
         status: 'listening',
         interimTranscript: '',
         finalTranscript: '',
-        pcmFramesReceived: 1,
+        pcmFramesReceived: 0,
         speakerRole: 'self',
       },
-      statusBanner: 'G2 MIC OPEN — Speak reply or tap a preset',
-      lastGestureLabel: 'Voice Reply Activated',
+      statusBanner: 'Listening on G2 microphone',
+      lastGestureLabel: 'G2 Mic Active',
     };
   }
 
@@ -206,8 +219,8 @@ function confirmSelectedAction(
       threads: updatedThreads,
       activeThreadId: nextId,
       selectedActionIndex: 0,
-      statusBanner: `Snoozed ${active.senderHandle} -> next priority`,
-      lastGestureLabel: 'Snoozed Thread',
+      statusBanner: null,
+      lastGestureLabel: 'Next thread',
     };
   }
 
@@ -228,7 +241,7 @@ export function telepilotReducer(
         ...state,
         activeThreadId: action.threadId,
         selectedActionIndex: 0,
-        mode: state.mode === 'armed_send' ? 'triage' : state.mode === 'sent_confirm' ? 'triage' : state.mode,
+        mode: state.mode === 'armed_send' || state.mode === 'sent_confirm' ? 'triage' : state.mode,
         armedSend: null,
         sentConfirm: null,
         statusBanner: null,
@@ -246,7 +259,7 @@ export function telepilotReducer(
         armedSend: null,
         sentConfirm: null,
         statusBanner: null,
-        lastGestureLabel: `Card ${((idx + 1) % state.threads.length) + 1}/${state.threads.length}`,
+        lastGestureLabel: `Thread ${((idx + 1) % state.threads.length) + 1}/${state.threads.length}`,
       };
     }
 
@@ -263,7 +276,7 @@ export function telepilotReducer(
         armedSend: null,
         sentConfirm: null,
         statusBanner: null,
-        lastGestureLabel: `Card ${prevIdx + 1}/${state.threads.length}`,
+        lastGestureLabel: `Thread ${prevIdx + 1}/${state.threads.length}`,
       };
     }
 
@@ -273,7 +286,7 @@ export function telepilotReducer(
       return {
         ...state,
         selectedActionIndex: nextIdx,
-        lastGestureLabel: `R1 Scroll -> Option ${nextIdx + 1}/${total}`,
+        lastGestureLabel: `Action ${nextIdx + 1}/${total}`,
       };
     }
 
@@ -284,29 +297,35 @@ export function telepilotReducer(
     }
 
     case 'ARM_REPLY': {
-      const active = getActiveThread(state);
-      if (!active || !action.replyText.trim()) return state;
-      const lastInbound = [...active.messages]
+      const target =
+        (action.threadId ? state.threads.find((t) => t.id === action.threadId) : null) ??
+        getActiveThread(state);
+      if (!target || !action.replyText.trim()) return state;
+      const lastInbound = [...target.messages]
         .reverse()
         .find((m) => m.direction === 'inbound');
+      const delaySec = state.undoGuardEnabled ? SAFETY_GUARD_SECONDS : 0;
+
       return {
         ...state,
+        activeThreadId: target.id,
         mode: 'armed_send',
         selectedActionIndex: 0,
         voice: createInitialVoiceState(),
         armedSend: {
-          threadId: active.id,
-          chatId: active.chatId,
-          recipientLabel: active.senderHandle,
+          threadId: target.id,
+          chatId: target.chatId,
+          recipientLabel: target.senderName,
           replyText: action.replyText.trim(),
           via: action.via,
-          secondsRemaining: SAFETY_GUARD_SECONDS,
-          totalSeconds: SAFETY_GUARD_SECONDS,
+          secondsRemaining: delaySec,
+          totalSeconds: Math.max(1, delaySec),
           replyToMessageId: lastInbound?.telegramMessageId,
+          transport: resolveTransportForThread(state, target),
         },
         sentConfirm: null,
-        statusBanner: `3s Safety Guard armed for ${active.senderHandle}`,
-        lastGestureLabel: 'Armed 3s Tap-to-Undo Guard',
+        statusBanner: delaySec > 0 ? `Sending in ${delaySec}s` : 'Sending reply',
+        lastGestureLabel: delaySec > 0 ? '3s Undo Armed' : 'Sending',
       };
     }
 
@@ -330,8 +349,8 @@ export function telepilotReducer(
         selectedActionIndex: 0,
         lastAbortedDraft: state.armedSend.replyText,
         armedSend: null,
-        statusBanner: action.reason || 'Send aborted by 3s Guard — draft preserved',
-        lastGestureLabel: 'Aborted Send (2x Tap / Esc)',
+        statusBanner: action.reason || 'Send cancelled',
+        lastGestureLabel: 'Send Cancelled',
       };
     }
 
@@ -340,7 +359,7 @@ export function telepilotReducer(
       const hh = String(now.getHours()).padStart(2, '0');
       const mm = String(now.getMinutes()).padStart(2, '0');
       const targetThread = state.threads.find((t) => t.id === action.threadId);
-      const recipientLabel = targetThread?.senderHandle ?? 'Telegram';
+      const recipientLabel = targetThread?.senderName ?? 'Telegram';
 
       const updatedThreads = state.threads.map((t) => {
         if (t.id !== action.threadId) return t;
@@ -353,7 +372,7 @@ export function telepilotReducer(
             {
               id: `out-${Date.now()}-${action.telegramMessageId}`,
               telegramMessageId: action.telegramMessageId,
-              sender: 'You (Even G2)',
+              sender: 'You',
               direction: 'outbound' as const,
               text: action.replyText,
               timestamp: `${hh}:${mm}`,
@@ -376,8 +395,8 @@ export function telepilotReducer(
           telegramMessageId: action.telegramMessageId,
           mode: action.mode,
         },
-        statusBanner: `Sent to ${recipientLabel} (msg #${action.telegramMessageId})`,
-        lastGestureLabel: 'Telegram Write Confirmed',
+        statusBanner: `Sent to ${recipientLabel}`,
+        lastGestureLabel: 'Reply Sent',
       };
     }
 
@@ -402,10 +421,17 @@ export function telepilotReducer(
       return {
         ...state,
         privacyMasked: nextMasked,
-        statusBanner: nextMasked
-          ? 'Eyes-Only Privacy Mask ON — sensitive figures redacted'
-          : 'Eyes-Only Privacy Mask UNLOCKED — full details visible',
-        lastGestureLabel: nextMasked ? 'Eyes-Only Locked' : 'Eyes-Only Unlocked',
+        statusBanner: nextMasked ? 'Eyes-Only mask enabled' : 'Sensitive fields visible',
+        lastGestureLabel: nextMasked ? 'Eyes-Only On' : 'Eyes-Only Off',
+      };
+    }
+
+    case 'TOGGLE_UNDO_GUARD': {
+      const nextEnabled =
+        action.enabled !== undefined ? action.enabled : !state.undoGuardEnabled;
+      return {
+        ...state,
+        undoGuardEnabled: nextEnabled,
       };
     }
 
@@ -413,17 +439,13 @@ export function telepilotReducer(
       return {
         ...state,
         brightness: action.brightness,
-        statusBanner: `Waveguide textColor set to level ${action.brightness}/4`,
       };
 
     case 'SET_CONNECTION_MODE':
       return {
         ...state,
         connectionMode: action.mode,
-        statusBanner:
-          action.mode === 'live'
-            ? 'Switched to Live Telegram Bot Relay Mode'
-            : 'Switched to Instant Interactive Demo Mode',
+        liveTransport: action.transport ?? state.liveTransport,
       };
 
     case 'START_VOICE':
@@ -438,11 +460,21 @@ export function telepilotReducer(
           status: 'listening',
           interimTranscript: '',
           finalTranscript: '',
-          pcmFramesReceived: 1,
+          pcmFramesReceived: 0,
           speakerRole: 'self',
         },
-        statusBanner: 'G2 Glasses MIC streaming — speak reply',
-        lastGestureLabel: 'Voice Capture Started',
+        statusBanner: 'Listening on microphone',
+        lastGestureLabel: 'Mic Listening',
+      };
+
+    case 'VOICE_TRANSCRIBING':
+      return {
+        ...state,
+        voice: {
+          ...state.voice,
+          status: 'transcribing',
+        },
+        statusBanner: 'Transcribing with Whisper...',
       };
 
     case 'VOICE_INTERIM':
@@ -452,6 +484,7 @@ export function telepilotReducer(
           ...state.voice,
           status: 'transcribing',
           interimTranscript: action.transcript,
+          engine: action.engine ?? state.voice.engine,
         },
       };
 
@@ -474,29 +507,36 @@ export function telepilotReducer(
           status: action.errorMessage ? 'error' : 'idle',
           errorMessage: action.errorMessage,
         },
-        statusBanner: action.errorMessage
-          ? `Mic note: ${action.errorMessage} — use G2 Voice Presets below`
-          : state.statusBanner,
+        statusBanner: action.errorMessage || null,
       };
 
-    case 'INJECT_THREAD':
+    case 'SET_THREADS':
       return {
         ...state,
-        threads: [action.thread, ...state.threads],
-        activeThreadId: action.thread.id,
+        threads: action.threads,
+        activeThreadId: action.threads[0]?.id ?? null,
         selectedActionIndex: 0,
         mode: 'triage',
         armedSend: null,
         sentConfirm: null,
-        statusBanner: `NEW P1 TELEGRAM DM from ${action.thread.senderHandle}`,
-        lastGestureLabel: 'Incoming Priority Push',
+        statusBanner: action.statusBanner ?? null,
       };
 
     case 'MERGE_LIVE_THREADS': {
       if (!action.threads.length) {
         return {
           ...state,
-          statusBanner: 'Polled Telegram Bot API — no new unread messages yet',
+          statusBanner: 'No new Telegram messages',
+        };
+      }
+      if (action.replaceDemo) {
+        return {
+          ...state,
+          threads: action.threads,
+          activeThreadId: action.threads[0].id,
+          selectedActionIndex: 0,
+          mode: 'triage',
+          statusBanner: null,
         };
       }
       const existingById = new Map(state.threads.map((t) => [t.id, t]));
@@ -512,7 +552,7 @@ export function telepilotReducer(
         activeThreadId: action.threads[0].id,
         selectedActionIndex: 0,
         mode: 'triage',
-        statusBanner: `Synced ${action.threads.length} live Telegram thread${action.threads.length > 1 ? 's' : ''}`,
+        statusBanner: null,
       };
     }
 
@@ -532,7 +572,7 @@ export function telepilotReducer(
         }
         return {
           ...state,
-          statusBanner: 'Syncing Telegram via Even G2 contextual menu...',
+          statusBanner: 'Syncing Telegram',
         };
       }
 
@@ -543,14 +583,18 @@ export function telepilotReducer(
 
       switch (action.eventType) {
         case OsEventTypeList.SCROLL_TOP_EVENT:
+          if (action.listIndex !== undefined) {
+            return telepilotReducer(state, { type: 'SET_ACTION_INDEX', index: action.listIndex });
+          }
           return telepilotReducer(state, { type: 'SCROLL_ACTION', delta: -1 });
 
         case OsEventTypeList.SCROLL_BOTTOM_EVENT:
+          if (action.listIndex !== undefined) {
+            return telepilotReducer(state, { type: 'SET_ACTION_INDEX', index: action.listIndex });
+          }
           return telepilotReducer(state, { type: 'SCROLL_ACTION', delta: 1 });
 
         case OsEventTypeList.CLICK_EVENT: {
-          // Left Temple single tap jumps smoothly to the next priority thread;
-          // R1 Ring click or Right Temple tap confirms the selected action.
           if (
             action.eventSource === EventSourceType.TOUCH_EVENT_FROM_GLASSES_L &&
             state.mode === 'triage'
@@ -568,7 +612,7 @@ export function telepilotReducer(
           if (state.mode === 'armed_send') {
             return telepilotReducer(state, {
               type: 'ABORT_ARMED_SEND',
-              reason: 'Aborted by R1/Temple Double-Tap',
+              reason: 'Cancelled via double-tap',
             });
           }
           if (state.mode === 'voice_capture') {
@@ -584,10 +628,10 @@ export function telepilotReducer(
           });
 
         case OsEventTypeList.LONG_PRESS_RELEASE_EVENT:
-          return {
-            ...state,
-            lastGestureLabel: 'Long-Press Released (Mic Listening)',
-          };
+          if (state.mode === 'voice_capture') {
+            return telepilotReducer(state, { type: 'VOICE_TRANSCRIBING' });
+          }
+          return state;
 
         default:
           return state;

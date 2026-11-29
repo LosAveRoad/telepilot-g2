@@ -18,9 +18,11 @@
     "@evenrealities/pretext": "0.1.4",
     "lucide-react": "^0.511.0",
     "react": "^19.1.0",
-    "react-dom": "^19.1.0"
+    "react-dom": "^19.1.0",
+    "telegram": "^2.26.22"
   },
   "devDependencies": {
+    "@evenrealities/evenhub-simulator": "^0.9.5",
     "@types/node": "^22.15.0",
     "@types/react": "^19.1.0",
     "@types/react-dom": "^19.1.0",

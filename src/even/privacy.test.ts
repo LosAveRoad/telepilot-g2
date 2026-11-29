@@ -1,18 +1,18 @@
 import { describe, expect, it } from 'vitest';
-import { redactSensitiveText } from './privacy';
+import { REDACTION_GLYPH, redactSensitiveText } from './privacy';
 
 describe('Eyes-Only Privacy Redaction Engine', () => {
-  it('masks currency amounts, rollback tokens, and wire numbers deterministically', () => {
+  it('masks currency amounts, rollback tokens, and wire numbers with typographic dots', () => {
     const text =
-      'Lock $450,000 tranche, wire ending 8842, rollback rbk_9941x, wallet 0x9fA12b88c012.';
+      'Lock $48,000 tranche, wire ending 8842, rollback rbk_9941x, wallet 0x9fA12b88c012.';
     const res = redactSensitiveText(text, true);
 
     expect(res.redactedCount).toBe(4);
-    expect(res.text).not.toContain('$450,000');
+    expect(res.text).not.toContain('$48,000');
     expect(res.text).not.toContain('8842');
     expect(res.text).not.toContain('rbk_9941x');
     expect(res.text).not.toContain('0x9fA12b88c012');
-    expect(res.text).toContain('ending [REDACTED]');
+    expect(res.text).toContain(`ending ${REDACTION_GLYPH}`);
   });
 
   it('masks OTP codes, phone numbers, and API keys', () => {
@@ -26,7 +26,7 @@ describe('Eyes-Only Privacy Redaction Engine', () => {
   });
 
   it('returns original text untouched when Eyes-Only mask is unlocked', () => {
-    const raw = 'Confirmed $128,500 ARR for Acme Robotics.';
+    const raw = 'Confirmed $125,000 annual MSA for Acme.';
     const res = redactSensitiveText(raw, false);
 
     expect(res.redactedCount).toBe(0);

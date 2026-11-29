@@ -1,4 +1,5 @@
 import type { TelegramThread } from '../types/telepilot';
+import { uint8ToBase64 } from './pcmWav';
 
 export type ParsedVoiceIntent =
   | { type: 'cancel_send'; rawTranscript: string }
@@ -6,11 +7,21 @@ export type ParsedVoiceIntent =
   | { type: 'toggle_privacy'; rawTranscript: string; reveal?: boolean }
   | { type: 'reply_draft'; rawTranscript: string; replyText: string };
 
-export interface VoicePreset {
-  id: string;
-  label: string;
+export interface TranscribeAudioResult {
+  ok: boolean;
   transcript: string;
+  engine: string;
   durationMs: number;
+  error?: string;
+}
+
+export interface DraftReplyResult {
+  ok: boolean;
+  intent: 'send' | 'cancel' | 'reveal' | 'hide' | 'next';
+  replyDraft: string;
+  suggestions: string[];
+  engine: string;
+  error?: string;
 }
 
 interface SpeechRecognitionAlternativeLike {
@@ -53,7 +64,7 @@ export function isWebSpeechSupported(): boolean {
 }
 
 /**
- * Deterministic Voice-to-Action intent parser optimized for Even G2 hands-free Telegram replies.
+ * Deterministic Voice-to-Action intent parser for Even G2 hands-free Telegram replies.
  */
 export function parseVoiceIntent(
   transcript: string,
@@ -81,7 +92,6 @@ export function parseVoiceIntent(
     return { type: 'toggle_privacy', rawTranscript: cleaned, reveal: false };
   }
 
-  // Quick approval shortcuts map cleanly to the active thread's primary quick reply if present
   if (
     /^(?:approve|approved|confirm|confirmed|looks good|lgtm|ship it|sign off)\.?$/.test(
       lower,
@@ -100,7 +110,6 @@ export function parseVoiceIntent(
     }
   }
 
-  // Strip natural spoken lead-in phrases ("Tell Elena ...", "Reply ...", "Say ...")
   let replyText = cleaned
     .replace(/^(?:hey\s+telepilot|telepilot)[,\s]+/i, '')
     .replace(/^(?:reply|respond|send|say|message)\s+(?:to\s+[\w@]+\s+)?(?:that\s+)?/i, '')
@@ -111,7 +120,6 @@ export function parseVoiceIntent(
     replyText = cleaned;
   }
 
-  // Capitalize first letter for crisp Telegram readability
   if (replyText.length > 0) {
     replyText = replyText.charAt(0).toUpperCase() + replyText.slice(1);
   }
@@ -124,172 +132,106 @@ export function parseVoiceIntent(
 }
 
 /**
- * Generates synthetic 16kHz PCM frame bytes for G2 Mic simulation via EvenHub SDK AudioEvent.
+ * POSTs encoded 16kHz RIFF/WAVE audio to our relay `/api/voice/transcribe` (Groq Whisper / OpenAI Whisper / Local Whisper).
  */
-export function createSimulatedPcmFrame(seed = 1, byteLength = 320): number[] {
-  const bytes = new Array<number>(byteLength);
-  for (let i = 0; i < byteLength; i += 1) {
-    const wave = Math.sin((i + seed * 17) * 0.24) * 90 + 128;
-    bytes[i] = Math.max(0, Math.min(255, Math.round(wave)));
+export async function transcribeWavViaRelay(
+  relayUrl: string,
+  wavBytes: Uint8Array,
+  fetchImpl: typeof fetch = fetch,
+): Promise<TranscribeAudioResult> {
+  const cleanBase = relayUrl.replace(/\/+$/, '');
+  const started = performance.now();
+  try {
+    const res = await fetchImpl(`${cleanBase}/api/voice/transcribe`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        wavBase64: uint8ToBase64(wavBytes),
+      }),
+    });
+    const data = (await res.json()) as Partial<TranscribeAudioResult>;
+    return {
+      ok: Boolean(res.ok && data.ok),
+      transcript: String(data.transcript || '').trim(),
+      engine: String(data.engine || 'unknown'),
+      durationMs: Number(data.durationMs || Math.round(performance.now() - started)),
+      error: data.error,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      transcript: '',
+      engine: 'offline',
+      durationMs: Math.round(performance.now() - started),
+      error: err instanceof Error ? err.message : 'Unable to reach STT relay',
+    };
   }
-  return bytes;
 }
 
-export function getContextualVoicePresets(thread: TelegramThread | null): VoicePreset[] {
-  if (!thread) {
-    return [
-      {
-        id: 'preset-default-ok',
-        label: 'Quick Ack',
-        transcript: 'Reply got it, following up shortly.',
-        durationMs: 900,
-      },
-      {
-        id: 'preset-next',
-        label: 'Next Thread',
-        transcript: 'Next priority message',
-        durationMs: 650,
-      },
-    ];
+/**
+ * Sends a voice transcript to `/api/voice/draft` (OpenRouter / OpenAI LLM with deterministic fallback)
+ * to refine a crisp <=60-char G2-ready Telegram reply draft and classify command intent.
+ */
+export async function refineVoiceDraftViaRelay(
+  relayUrl: string,
+  params: {
+    transcript: string;
+    thread?: TelegramThread | null;
+  },
+  fetchImpl: typeof fetch = fetch,
+): Promise<DraftReplyResult> {
+  const cleanBase = relayUrl.replace(/\/+$/, '');
+  const latestInbound = params.thread
+    ? [...params.thread.messages].reverse().find((m) => m.direction === 'inbound')?.text
+    : '';
+
+  try {
+    const res = await fetchImpl(`${cleanBase}/api/voice/draft`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        transcript: params.transcript,
+        senderName: params.thread?.senderName ?? '',
+        latestMessage: latestInbound ?? '',
+      }),
+    });
+    const data = (await res.json()) as Partial<DraftReplyResult>;
+    if (res.ok && data.ok && data.intent) {
+      return {
+        ok: true,
+        intent: data.intent,
+        replyDraft: String(data.replyDraft || '').trim(),
+        suggestions: Array.isArray(data.suggestions) ? data.suggestions : [],
+        engine: String(data.engine || 'deterministic'),
+      };
+    }
+  } catch {
+    // Offline fallback below
   }
 
-  switch (thread.category) {
-    case 'DEAL':
-      return [
-        {
-          id: 'deal-confirm',
-          label: 'Confirm Tranche',
-          transcript: 'Tell Elena confirmed, sending the signed memo in 10 minutes.',
-          durationMs: 1100,
-        },
-        {
-          id: 'deal-reschedule',
-          label: 'Push 30 Min',
-          transcript: 'Reply need 30 minutes, let us sync at 15:30 UTC.',
-          durationMs: 950,
-        },
-        {
-          id: 'deal-reveal',
-          label: 'Reveal Masked $',
-          transcript: 'Reveal amounts',
-          durationMs: 600,
-        },
-        {
-          id: 'deal-cancel',
-          label: 'Voice Cancel',
-          transcript: 'Cancel send',
-          durationMs: 550,
-        },
-      ];
-    case 'INCIDENT':
-      return [
-        {
-          id: 'inc-rollback',
-          label: 'Approve Rollback',
-          transcript: 'Reply approved, execute rollback to v2.14.2 and ping me once p99 recovers.',
-          durationMs: 1150,
-        },
-        {
-          id: 'inc-hold',
-          label: 'Hold 5 Min',
-          transcript: 'Reply hold rollback for 5 minutes while I inspect eu-west-2 traces.',
-          durationMs: 1000,
-        },
-        {
-          id: 'inc-next',
-          label: 'Skip to Next',
-          transcript: 'Next message',
-          durationMs: 600,
-        },
-        {
-          id: 'inc-cancel',
-          label: 'Voice Abort',
-          transcript: 'Abort send',
-          durationMs: 550,
-        },
-      ];
-    case 'CONTRACT':
-      return [
-        {
-          id: 'con-sign',
-          label: 'Approve DocuSign',
-          transcript: 'Tell Marcus approved on the 2x cap, send the DocuSign envelope now.',
-          durationMs: 1050,
-        },
-        {
-          id: 'con-review',
-          label: 'Review Later',
-          transcript: 'Reply reviewing section 9 after my walk, will sign by 18:00.',
-          durationMs: 950,
-        },
-        {
-          id: 'con-reveal',
-          label: 'Unmask ARR',
-          transcript: 'Unlock privacy',
-          durationMs: 600,
-        },
-        {
-          id: 'con-cancel',
-          label: 'Voice Cancel',
-          transcript: 'Cancel send',
-          durationMs: 550,
-        },
-      ];
-    case 'REVIEW':
-      return [
-        {
-          id: 'rev-merge',
-          label: 'LGTM Merge',
-          transcript: 'Tell Priya looks great, merge PR 418 for the release cut.',
-          durationMs: 1000,
-        },
-        {
-          id: 'rev-hold',
-          label: 'Hold Cut',
-          transcript: 'Reply hold merge until after the 17:00 simulator smoke test.',
-          durationMs: 950,
-        },
-        {
-          id: 'rev-next',
-          label: 'Next Card',
-          transcript: 'Snooze',
-          durationMs: 600,
-        },
-        {
-          id: 'rev-cancel',
-          label: 'Abort',
-          transcript: 'Cancel send',
-          durationMs: 550,
-        },
-      ];
-    default:
-      return [
-        {
-          id: 'mon-ack',
-          label: 'Acknowledge Alert',
-          transcript: 'Reply acknowledged read-only telemetry update, keep monitoring.',
-          durationMs: 1000,
-        },
-        {
-          id: 'mon-next',
-          label: 'Next Thread',
-          transcript: 'Next priority message',
-          durationMs: 600,
-        },
-        {
-          id: 'mon-reveal',
-          label: 'Reveal Metrics',
-          transcript: 'Reveal amounts',
-          durationMs: 600,
-        },
-        {
-          id: 'mon-cancel',
-          label: 'Cancel',
-          transcript: 'Cancel send',
-          durationMs: 550,
-        },
-      ];
+  const parsed = parseVoiceIntent(params.transcript, params.thread);
+  if (parsed.type === 'cancel_send') {
+    return { ok: true, intent: 'cancel', replyDraft: '', suggestions: [], engine: 'deterministic' };
   }
+  if (parsed.type === 'next_thread') {
+    return { ok: true, intent: 'next', replyDraft: '', suggestions: [], engine: 'deterministic' };
+  }
+  if (parsed.type === 'toggle_privacy') {
+    return {
+      ok: true,
+      intent: parsed.reveal ? 'reveal' : 'hide',
+      replyDraft: '',
+      suggestions: [],
+      engine: 'deterministic',
+    };
+  }
+  return {
+    ok: true,
+    intent: 'send',
+    replyDraft: parsed.replyText,
+    suggestions: [parsed.replyText],
+    engine: 'deterministic',
+  };
 }
 
 export interface LiveSpeechCallbacks {
@@ -300,7 +242,7 @@ export interface LiveSpeechCallbacks {
 }
 
 /**
- * Starts browser Web Speech API capture if available. Returns a stop() handle.
+ * Starts browser Web Speech API capture as secondary real-time companion STT when Whisper relay isn't configured.
  */
 export function startBrowserSpeechCapture(
   callbacks: LiveSpeechCallbacks,

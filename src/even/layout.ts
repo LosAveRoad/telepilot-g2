@@ -13,27 +13,25 @@ import {
   RebuildPageContainer,
   TextContainerProperty,
   TextContainerUpgrade,
+  utf8ByteLength,
   validateEvenHubPageContainer,
   type EvenHubPageContainerValidationResult,
 } from '@evenrealities/even_hub_sdk';
 import { redactSensitiveText } from './privacy';
 import type { HudRenderSnapshot } from '../types/telepilot';
 
-/** Exact Even Realities G2 optical waveguide resolution and LVGL typography metrics */
+/** Official Even Realities G2 optical waveguide resolution & LVGL metrics */
 export const G2_DISPLAY_WIDTH = 576;
 export const G2_DISPLAY_HEIGHT = 288;
 export const G2_LINE_HEIGHT = 27;
 
-/** 4-bit Monochrome Green 5-step brightness palette (textColor 0..4) */
-export const G2_TEXT_BRIGHTNESS_HEX: Record<0 | 1 | 2 | 3 | 4, string> = {
-  0: '#04120a',
-  1: '#0e4d29',
-  2: '#18984f',
-  3: '#22d972',
-  4: '#5cff9d',
-};
+/** Simulator v0.9.5 / firmware hard protocol caps */
+export const G2_MAX_LIST_ITEM_BYTES = 63;
+export const G2_SAFE_LIST_ITEM_BYTES = 48;
+export const G2_MAX_LIST_ITEMS = 20;
+export const G2_MAX_TEXT_BYTES = 999;
+export const G2_MAX_MENU_ITEM_BYTES = 32;
 
-/** Stable container IDs matching G2 firmware container slots */
 export const G2_CONTAINER_IDS = {
   HEADER: 1,
   BODY: 2,
@@ -44,8 +42,8 @@ export const G2_CONTAINER_IDS = {
 export const G2_MENU_ITEM_IDS = {
   TOGGLE_PRIVACY: 101,
   START_VOICE: 102,
-  SYNC_TELEGRAM: 103,
-  NEXT_THREAD: 104,
+  NEXT_THREAD: 103,
+  SYNC_TELEGRAM: 104,
 } as const;
 
 export interface WrappedG2Text {
@@ -78,17 +76,84 @@ export interface G2ContainerBox {
 
 export interface G2LayoutBuildResult {
   boxes: G2ContainerBox[];
+  headerLeft: string;
+  headerRight: string;
   startupContainer: CreateStartUpPageContainer;
   rebuildContainer: RebuildPageContainer;
+  headerUpgrade: TextContainerUpgrade;
   bodyUpgrade: TextContainerUpgrade;
+  footerUpgrade: TextContainerUpgrade;
   validation: EvenHubPageContainerValidationResult;
   bodyMetrics: WrappedG2Text;
   redactedCount: number;
 }
 
+export interface SimulatorSchemaAuditResult {
+  ok: boolean;
+  errors: string[];
+}
+
+const ALLOWED_TEXT_KEYS = new Set([
+  'containerID',
+  'containerName',
+  'xPosition',
+  'yPosition',
+  'width',
+  'height',
+  'borderWidth',
+  'borderColor',
+  'borderRadius',
+  'paddingLength',
+  'isEventCapture',
+  'zOrderIndex',
+  'content',
+  'textColor',
+]);
+
+const ALLOWED_LIST_KEYS = new Set([
+  'containerID',
+  'containerName',
+  'xPosition',
+  'yPosition',
+  'width',
+  'height',
+  'borderWidth',
+  'borderColor',
+  'borderRadius',
+  'paddingLength',
+  'isEventCapture',
+  'zOrderIndex',
+  'itemContainer',
+]);
+
+const ALLOWED_LIST_ITEM_KEYS = new Set([
+  'itemCount',
+  'itemWidth',
+  'isItemSelectBorderEn',
+  'itemName',
+]);
+
 export function clampBrightness(level: number): 0 | 1 | 2 | 3 | 4 {
   const clamped = Math.max(0, Math.min(4, Math.round(level)));
   return clamped as 0 | 1 | 2 | 3 | 4;
+}
+
+/**
+ * Truncates text safely so UTF-8 byte length never exceeds `maxBytes`.
+ */
+export function clampUtf8Bytes(input: string, maxBytes: number): string {
+  const str = String(input || '');
+  if (utf8ByteLength(str) <= maxBytes) return str;
+
+  const ellipsis = '...';
+  const target = Math.max(0, maxBytes - utf8ByteLength(ellipsis));
+  let acc = '';
+  for (const ch of Array.from(str)) {
+    const next = acc + ch;
+    if (utf8ByteLength(next) > target) break;
+    acc = next;
+  }
+  return `${acc.trimEnd()}${ellipsis}`;
 }
 
 export function measureSingleLinePx(text: string): number {
@@ -107,6 +172,29 @@ export function getCodepointAdvancePx(char: string): number {
 }
 
 /**
+ * Composes a Leica-rangefinder left/right aligned optical metadata line using
+ * exact `@evenrealities/pretext` advance widths so the line stays strictly within `maxPx`.
+ */
+export function alignOpticalRow(left: string, right: string, maxPx: number): string {
+  const safeRight = pxTruncate(right.trim(), Math.floor(maxPx * 0.45));
+  if (!safeRight) return pxTruncate(left.trim(), maxPx);
+
+  const rightPx = getTextWidth(safeRight);
+  const spacePx = Math.max(4, getTextWidth(' '));
+  const minGapPx = spacePx * 3;
+  const safeLeft = pxTruncate(left.trim(), Math.max(40, maxPx - rightPx - minGapPx));
+  const leftPx = getTextWidth(safeLeft);
+
+  const remainingPx = Math.max(minGapPx, maxPx - leftPx - rightPx - 4);
+  const spaceCount = Math.max(2, Math.floor(remainingPx / spacePx));
+  const combined = `${safeLeft}${' '.repeat(spaceCount)}${safeRight}`;
+
+  return getTextWidth(combined) <= maxPx
+    ? combined
+    : `${safeLeft}  ${safeRight}`;
+}
+
+/**
  * Pixel-accurate text wrapper backed directly by @evenrealities/pretext.
  * Guarantees every output line fits strictly within `maxWidthPx` and clamps cleanly
  * to `maxLines` with `pxTruncate(..., maxWidthPx)` so LVGL never clips on 576×288.
@@ -114,7 +202,7 @@ export function getCodepointAdvancePx(char: string): number {
 export function wrapTextForG2(
   text: string,
   maxWidthPx: number,
-  maxLines = 5,
+  maxLines = 3,
 ): WrappedG2Text {
   const safeMaxWidth = Math.max(40, Math.floor(maxWidthPx));
   const safeMaxLines = Math.max(1, maxLines);
@@ -146,7 +234,6 @@ export function wrapTextForG2(
       if (getTextWidth(token) <= safeMaxWidth) {
         current = token;
       } else {
-        // Hard-break an oversized unbroken token (e.g. URL or hash) codepoint by codepoint
         let slice = '';
         for (const ch of Array.from(token)) {
           const nextSlice = slice + ch;
@@ -200,184 +287,284 @@ function buildContextMenu(): MenuContainerProperty {
     menuItems: [
       new MenuItemProperty({
         itemID: G2_MENU_ITEM_IDS.TOGGLE_PRIVACY,
-        itemName: 'Eyes-Only Lock',
+        itemName: clampUtf8Bytes('Eyes-Only Mask', G2_MAX_MENU_ITEM_BYTES),
       }),
       new MenuItemProperty({
         itemID: G2_MENU_ITEM_IDS.START_VOICE,
-        itemName: 'Voice Reply',
+        itemName: clampUtf8Bytes('Reply by voice', G2_MAX_MENU_ITEM_BYTES),
       }),
       new MenuItemProperty({
         itemID: G2_MENU_ITEM_IDS.NEXT_THREAD,
-        itemName: 'Next Priority',
+        itemName: clampUtf8Bytes('Next message', G2_MAX_MENU_ITEM_BYTES),
       }),
       new MenuItemProperty({
         itemID: G2_MENU_ITEM_IDS.SYNC_TELEGRAM,
-        itemName: 'Sync Telegram',
+        itemName: clampUtf8Bytes('Sync Telegram', G2_MAX_MENU_ITEM_BYTES),
       }),
     ],
   });
 }
 
+function sanitizeActionLabel(raw: string): string {
+  const pxSafe = pxTruncate(raw.trim(), 480);
+  return clampUtf8Bytes(pxSafe, G2_SAFE_LIST_ITEM_BYTES);
+}
+
 /**
- * Generates exact 576×288 Even G2 LVGL container definitions AND SDK-validated
- * CreateStartUpPageContainer / RebuildPageContainer / TextContainerUpgrade payloads.
+ * Verifies every strict EvenHub Simulator v0.9.5 & G2 firmware constraint on serialized JSON.
+ */
+export function auditSimulatorContainerSchema(
+  container: CreateStartUpPageContainer | RebuildPageContainer,
+): SimulatorSchemaAuditResult {
+  const errors: string[] = [];
+  const sdkValidation = validateEvenHubPageContainer(container);
+  if (!sdkValidation.valid) {
+    errors.push(`SDK validation failed: ${sdkValidation.message}`);
+  }
+
+  const json = container.toJson();
+  const texts = Array.isArray(json.textObject) ? json.textObject : [];
+  const lists = Array.isArray(json.listObject) ? json.listObject : [];
+  const total = texts.length + lists.length;
+
+  if (json.containerTotalNum !== total) {
+    errors.push(`containerTotalNum (${json.containerTotalNum}) !== actual (${total})`);
+  }
+
+  const zOrders = new Set<number>();
+  let eventCaptureCount = 0;
+
+  for (const t of texts) {
+    for (const k of Object.keys(t)) {
+      if (!ALLOWED_TEXT_KEYS.has(k)) errors.push(`Unknown text field: ${k}`);
+    }
+    if (typeof t.zOrderIndex !== 'number') {
+      errors.push(`Missing zOrderIndex on text container ${t.containerName}`);
+    } else if (zOrders.has(t.zOrderIndex)) {
+      errors.push(`Duplicate zOrderIndex ${t.zOrderIndex}`);
+    } else {
+      zOrders.add(t.zOrderIndex);
+    }
+    if (t.isEventCapture === 1) eventCaptureCount += 1;
+    const contentBytes = utf8ByteLength(String(t.content || ''));
+    if (contentBytes > G2_MAX_TEXT_BYTES) {
+      errors.push(`Text container ${t.containerName} exceeds 999 bytes (${contentBytes})`);
+    }
+    if ((t.xPosition ?? 0) + (t.width ?? 0) > G2_DISPLAY_WIDTH) {
+      errors.push(`Text container ${t.containerName} overflows 576px width`);
+    }
+    if ((t.yPosition ?? 0) + (t.height ?? 0) > G2_DISPLAY_HEIGHT) {
+      errors.push(`Text container ${t.containerName} overflows 288px height`);
+    }
+  }
+
+  for (const l of lists) {
+    for (const k of Object.keys(l)) {
+      if (!ALLOWED_LIST_KEYS.has(k)) errors.push(`Unknown list field: ${k}`);
+    }
+    if (typeof l.zOrderIndex !== 'number') {
+      errors.push(`Missing zOrderIndex on list container ${l.containerName}`);
+    } else if (zOrders.has(l.zOrderIndex)) {
+      errors.push(`Duplicate zOrderIndex ${l.zOrderIndex}`);
+    } else {
+      zOrders.add(l.zOrderIndex);
+    }
+    if (l.isEventCapture === 1) eventCaptureCount += 1;
+    const ic = l.itemContainer;
+    if (!ic) {
+      errors.push(`Missing itemContainer on list ${l.containerName}`);
+      continue;
+    }
+    for (const k of Object.keys(ic)) {
+      if (!ALLOWED_LIST_ITEM_KEYS.has(k)) errors.push(`Unknown list item field: ${k}`);
+    }
+    const items: string[] = Array.isArray(ic.itemName) ? ic.itemName : [];
+    if (items.length === 0 || items.length > G2_MAX_LIST_ITEMS) {
+      errors.push(`List item count invalid: ${items.length}`);
+    }
+    if (ic.itemCount !== items.length) {
+      errors.push(`List itemCount (${ic.itemCount}) !== itemName.length (${items.length})`);
+    }
+    for (const item of items) {
+      const b = utf8ByteLength(item);
+      if (b > G2_MAX_LIST_ITEM_BYTES) {
+        errors.push(`List item exceeds 63 bytes (${b}): ${item}`);
+      }
+    }
+    if ((l.xPosition ?? 0) + (l.width ?? 0) > G2_DISPLAY_WIDTH) {
+      errors.push(`List container ${l.containerName} overflows 576px width`);
+    }
+    if ((l.yPosition ?? 0) + (l.height ?? 0) > G2_DISPLAY_HEIGHT) {
+      errors.push(`List container ${l.containerName} overflows 288px height`);
+    }
+  }
+
+  if (eventCaptureCount !== 1) {
+    errors.push(`Expected exactly 1 isEventCapture container, found ${eventCaptureCount}`);
+  }
+
+  return { ok: errors.length === 0, errors };
+}
+
+/**
+ * Dieter Rams / Leica Rangefinder / Even Realities optical waveguide layout (576×288).
+ * - Zero clunky nested boxes (borderWidth: 0 across header, body, list, footer).
+ * - Refined 5-step optical luminance hierarchy (whisper header textColor 2, luminous hero body textColor 4,
+ *   open-air action list with single native pill selection frame, whisper footer textColor 1).
+ * - 100% compliant with @evenrealities/even_hub_sdk@0.0.16 & @evenrealities/evenhub-simulator@0.9.5.
  */
 export function buildG2Layout(snapshot: HudRenderSnapshot): G2LayoutBuildResult {
-  const brightPrimary = clampBrightness(snapshot.brightness);
-  const brightSecondary = clampBrightness(Math.max(1, snapshot.brightness - 1));
-  const brightMuted = clampBrightness(Math.max(1, snapshot.brightness - 2));
+  const brightHero = clampBrightness(snapshot.brightness);
+  const brightMeta = clampBrightness(Math.min(2, Math.max(1, snapshot.brightness - 2)));
+  const brightWhisper = clampBrightness(Math.min(1, Math.max(1, snapshot.brightness - 3)));
 
-  const headerInnerPx = 560 - 16; // 544px
-  const bodyInnerPx = 560 - 20; // 540px
-  const footerInnerPx = 560 - 16;
+  const opticalX = 24;
+  const opticalWidth = 528;
 
-  let headerText = 'TELEPILOT G2  ·  INBOX CLEAR';
-  let bodySourceText = 'All priority Telegram threads resolved. Tap Sync or Inject Urgent DM to test live triage.';
-  let actionLabels: string[] = ['Sync Telegram', 'Voice Command'];
-  let footerText = 'R1: SCROLL  ·  TAP: CONFIRM  ·  HOLD: VOICE  ·  2X: UNDO';
+  let headerLeft = 'TelePilot';
+  let headerRight = 'Clear';
+  let bodySourceText = 'All priority messages handled.';
+  let actionLabels: string[] = ['Sync Telegram', 'Reply by voice'];
+  let footerText = 'Hold ring to dictate';
   let redactedCount = 0;
 
   if (snapshot.mode === 'armed_send' && snapshot.armedSend) {
     const secs = snapshot.armedSend.secondsRemaining;
-    headerText = pxTruncate(
-      `ARMED SEND (${secs}s)  ->  ${snapshot.armedSend.recipientLabel}`,
-      headerInnerPx,
-    );
+    const recipient = snapshot.thread?.senderName ?? snapshot.armedSend.recipientLabel;
+    const firstName = recipient.split(/\s+/)[0] || recipient;
+    headerLeft = `Sending to ${firstName}`;
+    headerRight = `${secs}s`;
     const maskedDraft = redactSensitiveText(snapshot.armedSend.replyText, snapshot.privacyMasked);
     redactedCount = maskedDraft.redactedCount;
-    bodySourceText = `"${maskedDraft.text}"\nSending via Telegram sendMessage in ${secs}s...`;
-    actionLabels = ['[2X TAP / ESC] ABORT SEND', '[TAP] SEND IMMEDIATELY'];
-    footerText = pxTruncate(
-      `SAFETY GUARD ACTIVE  ·  ${secs}s TAP-TO-UNDO WINDOW`,
-      footerInnerPx,
-    );
+    bodySourceText = `"${maskedDraft.text}"`;
+    actionLabels = ['Cancel send', 'Send now'];
+    footerText = 'Double-tap to cancel';
   } else if (snapshot.mode === 'voice_capture') {
-    const target = snapshot.thread ? snapshot.thread.senderHandle : 'Telegram';
-    headerText = pxTruncate(
-      `G2 MIC LIVE [SELF]  ->  ${target}`,
-      headerInnerPx,
-    );
-    const spoken =
-      snapshot.voice.interimTranscript ||
+    const target = snapshot.thread ? snapshot.thread.senderName : 'Telegram';
+    headerLeft =
+      snapshot.voice.status === 'transcribing'
+        ? `Transcribing  ·  ${target}`
+        : `Listening  ·  ${target}`;
+    headerRight = 'Mic';
+    bodySourceText =
       snapshot.voice.finalTranscript ||
-      'Listening on Even G2 beamformed mic... speak reply or say "Cancel".';
-    bodySourceText = spoken;
-    actionLabels = ['Confirm Voice Draft', 'Abort Voice Capture'];
-    footerText = pxTruncate(
-      `PCM FRAMES: ${snapshot.voice.pcmFramesReceived}  ·  TAP TO ARM 3s SEND`,
-      footerInnerPx,
-    );
+      snapshot.voice.interimTranscript ||
+      'Speak your reply naturally...';
+    actionLabels = ['Send voice reply', 'Cancel'];
+    footerText =
+      snapshot.voice.status === 'transcribing'
+        ? 'Processing via Whisper'
+        : 'Release to transcribe';
   } else if (snapshot.mode === 'sent_confirm' && snapshot.sentConfirm) {
-    headerText = pxTruncate(
-      `SENT TO ${snapshot.sentConfirm.recipientLabel}  ·  MSG #${snapshot.sentConfirm.telegramMessageId}`,
-      headerInnerPx,
-    );
+    const recipient = snapshot.thread?.senderName ?? snapshot.sentConfirm.recipientLabel;
+    headerLeft = `Sent to ${recipient}`;
+    headerRight = 'Done';
     const maskedSent = redactSensitiveText(snapshot.sentConfirm.replyText, snapshot.privacyMasked);
     redactedCount = maskedSent.redactedCount;
-    bodySourceText = `Delivered (${snapshot.sentConfirm.mode.toUpperCase()}): "${maskedSent.text}"`;
-    actionLabels = ['Next Priority Card', 'Keep Reviewing'];
-    footerText = pxTruncate(
-      'TELEGRAM WRITE CONFIRMED  ·  ADVANCING QUEUE',
-      footerInnerPx,
-    );
+    bodySourceText = `"${maskedSent.text}"`;
+    actionLabels = ['Next message', 'Stay here'];
+    footerText = 'Delivered via Telegram';
   } else if (snapshot.thread) {
     const t = snapshot.thread;
-    const latestInbound = [...t.messages].reverse().find((m) => m.direction === 'inbound') ?? t.messages[0];
-    const privacyTag = snapshot.privacyMasked ? 'EYES-ONLY' : 'OPEN';
+    const latestInbound =
+      [...t.messages].reverse().find((m) => m.direction === 'inbound') ?? t.messages[0];
     const queueLabel = `${snapshot.queueIndex + 1}/${Math.max(1, snapshot.queueTotal)}`;
-    const modeTag = snapshot.connectionMode === 'live' ? 'LIVE' : 'DEMO';
-    headerText = pxTruncate(
-      `${t.priority} ${t.category} · ${t.senderName} (${t.senderHandle}) [${queueLabel} ${privacyTag} ${modeTag}]`,
-      headerInnerPx,
-    );
+
+    headerLeft = `${t.senderName}  ·  ${t.receivedAt}`;
+    headerRight = snapshot.privacyMasked ? `Private  ·  ${queueLabel}` : queueLabel;
 
     const rawBody = latestInbound ? latestInbound.text : t.summary;
     const redaction = redactSensitiveText(rawBody, snapshot.privacyMasked);
     redactedCount = redaction.redactedCount;
     bodySourceText = redaction.text;
 
-    actionLabels = t.actions.map((a, idx) =>
-      pxTruncate(`${idx + 1}. ${a.label}`, 250),
-    );
+    actionLabels = t.actions.slice(0, 4).map((a) => sanitizeActionLabel(a.label));
 
-    const statusHint = snapshot.statusBanner
-      ? snapshot.statusBanner
-      : redactedCount > 0
-        ? `${redactedCount} SENSITIVE FIELD${redactedCount > 1 ? 'S' : ''} MASKED · [P] REVEAL · [V] VOICE`
-        : 'R1 SCROLL ACTIONS · TAP CONFIRM · HOLD VOICE · [P] PRIVACY';
-    footerText = pxTruncate(statusHint, footerInnerPx);
+    footerText =
+      redactedCount > 0
+        ? 'Private fields hidden  ·  Double-tap to reveal'
+        : 'Scroll ring  ·  Tap to send  ·  Hold for voice';
   }
 
-  const bodyMetrics = wrapTextForG2(bodySourceText, bodyInnerPx, 4);
+  const safeHeader = clampUtf8Bytes(
+    alignOpticalRow(headerLeft, headerRight, opticalWidth),
+    120,
+  );
+  const bodyMetrics = wrapTextForG2(bodySourceText, opticalWidth, 2);
+  const safeBody = clampUtf8Bytes(bodyMetrics.lines.join('\n'), G2_MAX_TEXT_BYTES - 40);
+  const safeActions = actionLabels.slice(0, 4).map(sanitizeActionLabel);
+  const safeFooter = clampUtf8Bytes(pxTruncate(footerText, opticalWidth), 120);
 
+  // Open-air floating layout: borderWidth: 0 on all text containers, generous heights so LVGL never draws scrollbars
   const headerContainer = new TextContainerProperty({
     containerID: G2_CONTAINER_IDS.HEADER,
     containerName: 'telepilot-header',
-    xPosition: 8,
+    xPosition: opticalX,
     yPosition: 6,
-    width: 560,
-    height: 34,
-    paddingLength: 6,
-    borderWidth: 1,
-    borderColor: 2,
-    borderRadius: 4,
+    width: opticalWidth,
+    height: 36,
+    paddingLength: 0,
+    borderWidth: 0,
+    borderColor: 0,
+    borderRadius: 0,
     zOrderIndex: 1,
-    content: headerText,
-    textColor: brightPrimary,
+    content: safeHeader,
+    textColor: brightMeta,
     isEventCapture: 0,
   });
 
   const bodyContainer = new TextContainerProperty({
     containerID: G2_CONTAINER_IDS.BODY,
     containerName: 'telepilot-body',
-    xPosition: 8,
-    yPosition: 44,
-    width: 560,
-    height: 126,
-    paddingLength: 8,
-    borderWidth: 1,
-    borderColor: 1,
-    borderRadius: 6,
+    xPosition: opticalX,
+    yPosition: 46,
+    width: opticalWidth,
+    height: 70,
+    paddingLength: 0,
+    borderWidth: 0,
+    borderColor: 0,
+    borderRadius: 0,
     zOrderIndex: 2,
-    content: bodyMetrics.lines.join('\n'),
-    textColor: brightPrimary,
+    content: safeBody,
+    textColor: brightHero,
     isEventCapture: 0,
   });
 
   const listContainer = new ListContainerProperty({
     containerID: G2_CONTAINER_IDS.ACTION_LIST,
     containerName: 'telepilot-actions',
-    xPosition: 8,
-    yPosition: 174,
-    width: 560,
-    height: 76,
-    paddingLength: 4,
-    borderWidth: 1,
-    borderColor: 2,
-    borderRadius: 6,
+    xPosition: opticalX,
+    yPosition: 120,
+    width: opticalWidth,
+    height: 128,
+    paddingLength: 0,
+    borderWidth: 0,
+    borderColor: 0,
+    borderRadius: 0,
     zOrderIndex: 3,
     isEventCapture: 1,
     itemContainer: new ListItemContainerProperty({
-      itemCount: actionLabels.length,
-      itemWidth: 544,
+      itemCount: safeActions.length,
+      itemWidth: opticalWidth - 4,
       isItemSelectBorderEn: 1,
-      itemName: actionLabels,
+      itemName: safeActions,
     }),
   });
 
   const footerContainer = new TextContainerProperty({
     containerID: G2_CONTAINER_IDS.FOOTER,
     containerName: 'telepilot-footer',
-    xPosition: 8,
-    yPosition: 254,
-    width: 560,
-    height: 28,
-    paddingLength: 4,
+    xPosition: opticalX,
+    yPosition: 252,
+    width: opticalWidth,
+    height: 36,
+    paddingLength: 0,
     borderWidth: 0,
+    borderColor: 0,
     borderRadius: 0,
     zOrderIndex: 4,
-    content: footerText,
-    textColor: brightMuted,
+    content: safeFooter,
+    textColor: brightWhisper,
     isEventCapture: 0,
   });
 
@@ -397,11 +584,25 @@ export function buildG2Layout(snapshot: HudRenderSnapshot): G2LayoutBuildResult 
     menuObject,
   });
 
+  const headerUpgrade = new TextContainerUpgrade({
+    containerID: G2_CONTAINER_IDS.HEADER,
+    containerName: 'telepilot-header',
+    content: safeHeader,
+    textColor: brightMeta,
+  });
+
   const bodyUpgrade = new TextContainerUpgrade({
     containerID: G2_CONTAINER_IDS.BODY,
     containerName: 'telepilot-body',
-    content: bodyMetrics.lines.join('\n'),
-    textColor: brightPrimary,
+    content: safeBody,
+    textColor: brightHero,
+  });
+
+  const footerUpgrade = new TextContainerUpgrade({
+    containerID: G2_CONTAINER_IDS.FOOTER,
+    containerName: 'telepilot-footer',
+    content: safeFooter,
+    textColor: brightWhisper,
   });
 
   const validation = validateEvenHubPageContainer(startupContainer);
@@ -411,29 +612,29 @@ export function buildG2Layout(snapshot: HudRenderSnapshot): G2LayoutBuildResult 
       id: G2_CONTAINER_IDS.HEADER,
       name: 'telepilot-header',
       kind: 'text',
-      x: 8,
+      x: opticalX,
       y: 6,
-      width: 560,
-      height: 34,
-      padding: 6,
-      borderWidth: 1,
+      width: opticalWidth,
+      height: 36,
+      padding: 0,
+      borderWidth: 0,
       zOrderIndex: 1,
-      textColor: brightPrimary,
-      lines: [headerText],
-      lineWidths: [getTextWidth(headerText)],
+      textColor: brightMeta,
+      lines: [safeHeader],
+      lineWidths: [getTextWidth(safeHeader)],
     },
     {
       id: G2_CONTAINER_IDS.BODY,
       name: 'telepilot-body',
       kind: 'text',
-      x: 8,
-      y: 44,
-      width: 560,
-      height: 126,
-      padding: 8,
-      borderWidth: 1,
+      x: opticalX,
+      y: 46,
+      width: opticalWidth,
+      height: 70,
+      padding: 0,
+      borderWidth: 0,
       zOrderIndex: 2,
-      textColor: brightPrimary,
+      textColor: brightHero,
       lines: bodyMetrics.lines,
       lineWidths: bodyMetrics.lineWidths,
     },
@@ -441,43 +642,47 @@ export function buildG2Layout(snapshot: HudRenderSnapshot): G2LayoutBuildResult 
       id: G2_CONTAINER_IDS.ACTION_LIST,
       name: 'telepilot-actions',
       kind: 'list',
-      x: 8,
-      y: 174,
-      width: 560,
-      height: 76,
-      padding: 4,
-      borderWidth: 1,
+      x: opticalX,
+      y: 120,
+      width: opticalWidth,
+      height: 128,
+      padding: 0,
+      borderWidth: 0,
       zOrderIndex: 3,
-      textColor: brightSecondary,
-      lines: actionLabels,
-      lineWidths: actionLabels.map((lbl) => getTextWidth(lbl)),
+      textColor: brightHero,
+      lines: safeActions,
+      lineWidths: safeActions.map((lbl) => getTextWidth(lbl)),
       selectedIndex: Math.min(
         Math.max(0, snapshot.selectedActionIndex),
-        Math.max(0, actionLabels.length - 1),
+        Math.max(0, safeActions.length - 1),
       ),
     },
     {
       id: G2_CONTAINER_IDS.FOOTER,
       name: 'telepilot-footer',
       kind: 'text',
-      x: 8,
-      y: 254,
-      width: 560,
-      height: 28,
-      padding: 4,
+      x: opticalX,
+      y: 252,
+      width: opticalWidth,
+      height: 36,
+      padding: 0,
       borderWidth: 0,
       zOrderIndex: 4,
-      textColor: brightMuted,
-      lines: [footerText],
-      lineWidths: [getTextWidth(footerText)],
+      textColor: brightWhisper,
+      lines: [safeFooter],
+      lineWidths: [getTextWidth(safeFooter)],
     },
   ];
 
   return {
     boxes,
+    headerLeft,
+    headerRight,
     startupContainer,
     rebuildContainer,
+    headerUpgrade,
     bodyUpgrade,
+    footerUpgrade,
     validation,
     bodyMetrics,
     redactedCount,

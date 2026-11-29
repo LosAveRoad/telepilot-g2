@@ -9,9 +9,11 @@ export type ThreadCategory =
 
 export type ThreadStatus = 'pending' | 'replied' | 'snoozed';
 
+export type TelegramTransport = 'demo' | 'mtproto' | 'bot';
+
 export interface SmartAction {
   id: string;
-  label: string; // Short 576x288 G2 button/list label
+  label: string; // Concise <= 44-byte Even G2 ListContainer label
   replyText: string; // Actual outbound Telegram message text
   kind: 'quick_reply' | 'voice_reply' | 'snooze' | 'ack_readonly';
 }
@@ -23,7 +25,7 @@ export interface ThreadMessage {
   direction: 'inbound' | 'outbound';
   text: string;
   timestamp: string;
-  via?: 'telegram' | 'g2_ring' | 'g2_voice' | 'g2_temple';
+  via?: 'telegram' | 'g2_ring' | 'g2_voice' | 'g2_temple' | 'companion';
 }
 
 export interface TelegramThread {
@@ -33,6 +35,7 @@ export interface TelegramThread {
   chatType: 'private' | 'group' | 'bot';
   senderName: string;
   senderHandle: string;
+  avatarTint?: string;
   priority: PriorityLevel;
   category: ThreadCategory;
   unreadCount: number;
@@ -40,6 +43,7 @@ export interface TelegramThread {
   summary: string;
   readOnly?: boolean;
   status: ThreadStatus;
+  transport?: TelegramTransport;
   messages: ThreadMessage[];
   actions: SmartAction[];
 }
@@ -51,10 +55,11 @@ export interface ArmedSendState {
   chatId: string | number;
   recipientLabel: string;
   replyText: string;
-  via: 'g2_ring' | 'g2_voice' | 'g2_temple';
+  via: 'g2_ring' | 'g2_voice' | 'g2_temple' | 'companion';
   secondsRemaining: number;
   totalSeconds: number;
   replyToMessageId?: number;
+  transport: TelegramTransport;
 }
 
 export interface SentConfirmState {
@@ -67,12 +72,13 @@ export interface SentConfirmState {
 
 export interface VoiceSessionState {
   active: boolean;
-  source: 'glasses_mic' | 'browser_speech' | 'pcm_sim';
+  source: 'glasses_mic' | 'browser_pcm' | 'browser_speech';
   status: 'idle' | 'listening' | 'transcribing' | 'error';
   interimTranscript: string;
   finalTranscript: string;
   pcmFramesReceived: number;
   speakerRole: 'self' | 'other' | 'unknown';
+  engine?: string;
   errorMessage?: string;
 }
 
@@ -87,6 +93,26 @@ export interface DeviceTelemetry {
   launchSource: 'appMenu' | 'glassesMenu';
   micActive: boolean;
   textBrightness: 0 | 1 | 2 | 3 | 4;
+}
+
+export interface MtprotoUser {
+  id: string;
+  firstName: string;
+  lastName: string;
+  username: string;
+  phone: string;
+}
+
+export interface RelayHealthStatus {
+  ok: boolean;
+  service?: string;
+  version?: string;
+  hasEnvToken?: boolean;
+  mtprotoConnected?: boolean;
+  mtprotoUser?: MtprotoUser | null;
+  sttEngine?: 'groq' | 'openai' | 'local_or_browser' | string;
+  llmEngine?: 'openrouter' | 'openai' | 'deterministic' | string;
+  error?: string;
 }
 
 export interface SdkAuditEntry {
