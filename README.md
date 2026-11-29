@@ -1,11 +1,14 @@
 # TelePilot G2 — One-Glance Read & Write Telegram Copilot for Even Realities G2
 
 > **Heads Up: Even Realities Hackathon by TVM Ventures & Daos Hub**
-> - **Live Interactive Demo:** https://losaveroad.github.io/telepilot-g2/ · **GitHub Repo:** https://github.com/LosAveRoad/telepilot-g2
-> - **Primary Track:** Messaging & News
-> - **Special Prize Eligibility:** Best Telegram Integration ($1,000)
-> - **Secondary Track:** AI Assistants & Work
+> - **Live Companion Demo:** https://losaveroad.github.io/telepilot-g2/
+> - **1080p Official Simulator Demo Video:** https://github.com/LosAveRoad/telepilot-g2/releases/download/v1.0.0/telepilot-g2-demo-1080p.mp4
+> - **Stamped Even Hub `.ehpk` Package:** https://github.com/LosAveRoad/telepilot-g2/releases/download/v1.0.0/telepilot-g2.ehpk
+> - **GitHub Repo:** https://github.com/LosAveRoad/telepilot-g2
+> - **Primary Track:** Messaging & News · **Special Prize Eligibility:** Best Telegram Integration ($1,000) · **Secondary Track:** AI Assistants & Work
 > - **Freshness Disclosure:** 100% of this repository, source code, tests, relay server, and `.ehpk` package were authored fresh from scratch on **November 29, 2026** specifically for this hackathon.
+
+![TelePilot G2 — Even Realities G2 576x288 Optical HUD and Companion App](docs/telepilot-g2-showcase.png)
 
 **TelePilot G2** eliminates constant phone-checking for Telegram power users (founders, on-call engineers, dealmakers, and ops leads). Instead of drowning in 40 unread group chats, TelePilot G2 ranks your inbox (`P1 -> P2 -> P3`), renders **one glanceable priority thread at a time** on the Even Realities G2 **576×288 4-bit monochrome green optical waveguide**, and lets you **reply hands-free in under 3 seconds** via **Even R1 Ring**, **G2 Temple taps**, or **G2 Glasses 16kHz PCM Mic + Whisper STT** — safeguarded by a **3-Second Tap-to-Undo Guard** and **Eyes-Only Privacy Mask**.
 

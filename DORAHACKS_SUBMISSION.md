@@ -6,9 +6,10 @@
 **Primary Track:** Messaging & News  
 **Special Prize Nomination:** Best Telegram Integration ($1,000)  
 **Secondary Track:** AI Assistants & Work  
-**Live Interactive Demo:** https://losaveroad.github.io/telepilot-g2/  
+**Live Interactive Companion Demo:** https://losaveroad.github.io/telepilot-g2/  
+**1080p Official Simulator Demo Film:** https://github.com/LosAveRoad/telepilot-g2/releases/download/v1.0.0/telepilot-g2-demo-1080p.mp4  
 **Public GitHub Repository:** https://github.com/LosAveRoad/telepilot-g2  
-**Even Hub `.ehpk` Package:** `release/telepilot-g2.ehpk` (stamped with `@evenrealities/evenhub-cli@0.2.0`, `min_app_version: 2.2.10`, `min_sdk_version: 0.0.16`)  
+**Stamped Even Hub `.ehpk` Package:** https://github.com/LosAveRoad/telepilot-g2/releases/download/v1.0.0/telepilot-g2.ehpk (stamped with `@evenrealities/evenhub-cli@0.2.0`, `min_app_version: 2.2.10`, `min_sdk_version: 0.0.16`)  
 **Build Freshness Disclosure:** 100% of code, tests, relay server, and `.ehpk` packaging were built fresh on November 29, 2026 for this hackathon.
 
 ---
